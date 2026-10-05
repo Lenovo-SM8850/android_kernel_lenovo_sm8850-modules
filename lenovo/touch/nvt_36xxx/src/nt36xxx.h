@@ -275,6 +275,7 @@ struct nvt_ts_data {
 	int usb_plug_status;
 	int fw_update_stat;
 #endif
+	bool fw_loaded;
 
 #ifdef CONFIG_MTK_SPI
 	struct mt_chip_conf spi_ctrl;
@@ -294,13 +295,15 @@ struct nvt_ts_data {
 	bool finger_event_flag;
 	bool stylus_event_flag;
 #endif
-#ifdef BUILD_BALDUR_TOUCH
+#ifdef BUILD_NOVATEK_TOUCH
 	uint8_t haptics_state;
 	uint8_t pen_wakeup_state;
 	uint8_t pen_type;
 	uint8_t high_report_rate;
 	uint8_t report_threshold;
 	uint8_t game_edge;
+	bool report_threshold_valid;
+	bool game_edge_valid;
 #endif
 #endif
 #if NVT_PM_WAIT_BUS_RESUME_COMPLETE
@@ -412,8 +415,7 @@ int32_t nvt_pen_type_set(uint8_t status);
 int32_t nvt_pen_wakeup_set(uint8_t status);
 void nvt_restore_pen_settings_locked(void);
 int32_t nvt_high_report_rate_set(uint8_t status);
-int32_t nvt_report_threshold_set(uint8_t status);
-int32_t nvt_game_edge_set(uint8_t status);
+void nvt_restore_game_settings_locked(void);
 int32_t nvt_ts_platform_driver_init(void);
 
 #endif /* _LINUX_NVT_TOUCH_H */

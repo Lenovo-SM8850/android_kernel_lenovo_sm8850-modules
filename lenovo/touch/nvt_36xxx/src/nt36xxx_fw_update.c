@@ -893,6 +893,7 @@ int32_t nvt_update_firmware(char *firmware_name)
 	}
 
 	/* download firmware process */
+	ts->fw_loaded = false;
 	if (ts->hw_crc)
 		ret = nvt_download_firmware_hw_crc();
 	else
@@ -907,11 +908,19 @@ int32_t nvt_update_firmware(char *firmware_name)
 #if NVT_SET_CHARGER
 	ts->fw_update_stat = 1;
 #endif
+	ts->fw_loaded = !strcmp(firmware_name, BOOT_UPDATE_FIRMWARE_NAME);
 	/* Get FW Info */
 	ret = nvt_get_fw_info();
 	if (ret) {
 		NVT_ERR("nvt_get_fw_info failed. (%d)\n", ret);
 	}
+#if NVT_CUST_PROC_CMD && defined(BUILD_NOVATEK_TOUCH)
+	/* All download callers hold ts->lock. Do not replay into MP firmware. */
+	if (ts->fw_loaded) {
+		nvt_restore_pen_settings_locked();
+		nvt_restore_game_settings_locked();
+	}
+#endif
 #if NVT_SET_CHARGER
 	if (ts->nvt_charger_notify_wq != NULL)
 		queue_work(ts->nvt_charger_notify_wq, &ts->charger_notify_work);
@@ -950,7 +959,7 @@ void Boot_Update_Firmware(struct work_struct *work)
 		NVT_LOG("load_fw_completion is NULL\n");
 #if NVT_SUPPORT_PEN
 	if(ts->probe_state == 1){
-#ifdef BUILD_BALDUR_TOUCH
+#ifdef BUILD_NOVATEK_TOUCH
 		/* Boot init may select pen support before this delayed download. */
 		nvt_support_pen_set(ts->pen_state <= 3 ? ts->pen_state & 1 : 0);
 #else
