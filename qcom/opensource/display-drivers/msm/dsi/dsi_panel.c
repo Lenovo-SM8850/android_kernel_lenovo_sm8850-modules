@@ -4659,6 +4659,8 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	panel->lenovo_lcd = IS_ENABLED(CONFIG_DRM_MSM_LENOVO_DISPLAY) &&
 		of_property_read_bool(of_root, "lenovo,lcd-display") &&
 		of_property_read_bool(of_node, "lenovo,lcd-power-sequence");
+	panel->lenovo_oled = IS_ENABLED(CONFIG_DRM_MSM_LENOVO_DISPLAY) &&
+		of_property_read_bool(of_node, "lenovo,oled-power-sequence");
 	panel->power_info.lenovo_lcd = panel->lenovo_lcd;
 	panel->post_power_info.lenovo_lcd = panel->lenovo_lcd;
 	panel->parent = parent;

@@ -137,6 +137,10 @@ int lenovo_panel_oled_power_off(struct dsi_panel *panel)
 			DSI_WARN("set dir for panel test gpio failed rc=%d\n", rc);
 	}
 	lenovo_panel_delay(panel, 0, 2000, 2100);
+	rc = lenovo_oled_supply(panel, "vci", false);
+	if (rc)
+		DSI_ERR("hy [%s] failed to enable vregs, rc=%d ,vci=%s\n",
+			panel->name, rc, "vci");
 	lenovo_panel_delay(panel, 1, 2000, 2100);
 	rc = lenovo_oled_pin(panel, panel->pinctrl.vo4_set[0]);
 	if (rc)
@@ -150,13 +154,15 @@ int lenovo_panel_oled_power_off(struct dsi_panel *panel)
 	if (rc)
 		DSI_ERR("[%s] failed to set oled_nreset_sleep pinctrl, rc=%d\n", panel->name, rc);
 	lenovo_panel_delay(panel, 4, 1000, 1100);
+	rc = lenovo_oled_supply(panel, "vddio", false);
+	if (rc)
+		DSI_ERR("hy [%s] failed to enable vregs, rc=%d ,vddio=%s\n",
+			panel->name, rc, "vddio");
 	lenovo_panel_delay(panel, 5, 2000, 2100);
 	rc = dsi_panel_set_pinctrl_state(panel, false, false);
 	if (rc)
 		DSI_ERR("[%s] failed set pinctrl state, rc=%d\n", panel->name, rc);
-	rc = dsi_pwr_enable_regulator(&panel->power_info, false);
-	if (rc)
-		DSI_ERR("[%s] failed to enable vregs, rc=%d\n", panel->name, rc);
+	/* The individual VCI and VDDIO transitions already released both votes. */
 	DSI_INFO("dsi panel power off end ...\n");
 	return rc;
 }
