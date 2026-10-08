@@ -162,9 +162,7 @@ int lenovo_panel_oled_power_off(struct dsi_panel *panel)
 	rc = dsi_panel_set_pinctrl_state(panel, false, false);
 	if (rc)
 		DSI_ERR("[%s] failed set pinctrl state, rc=%d\n", panel->name, rc);
-	rc = dsi_pwr_enable_regulator(&panel->power_info, false);
-	if (rc)
-		DSI_ERR("[%s] failed to enable vregs, rc=%d\n", panel->name, rc);
+	/* The individual VCI and VDDIO transitions already released both votes. */
 	DSI_INFO("dsi panel power off end ...\n");
 	return rc;
 }
