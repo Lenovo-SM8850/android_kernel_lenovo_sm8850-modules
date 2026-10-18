@@ -74,7 +74,7 @@ struct goodix_thp {
 	int irq;
 	bool dead, ready, irq_enabled, hal_ready, powered, wake_enabled;
 	bool iovdd_enabled, avdd_enabled, esd_supported, esd_enabled, irq_seen;
-	bool restore_modes, pm_suspended, irq_pending, panel_blank;
+	bool restore_modes, pm_suspended, irq_pending, panel_blank, reset_low;
 	int charger_sent;
 	struct notifier_block charger_notifier;
 	struct delayed_work panel_work, esd_work, mode_work;
@@ -87,7 +87,6 @@ struct thp_control {
 	const char *name;
 	u8 command;
 	int value;
-	bool valid;
 };
 static int thp_send_command(struct goodix_thp *thp, u8 cmd, u16 data);
 static int thp_sleep(struct goodix_thp *thp, bool suspend);
@@ -115,7 +114,11 @@ static int thp_enter(struct sk_buff *skb, struct genl_info *info)
 
 	mutex_lock(&thp_netlink_lock);
 	if (thp_device) {
+		mutex_lock(&thp_device->bus_lock);
 		WRITE_ONCE(thp_device->portid, info->snd_portid);
+		thp_device->hal_ready = false;
+		thp_device->restore_modes = true;
+		mutex_unlock(&thp_device->bus_lock);
 		ret = 0;
 	}
 	mutex_unlock(&thp_netlink_lock);
@@ -268,11 +271,16 @@ ATTRIBUTE_GROUPS(thp);
 
 static int thp_control_send(struct thp_control *control, int value)
 {
-	u8 command[8] = { 0, 0, 6, 0xce, control->command, 0, 0, 0 };
-	int size = sizeof(command);
+	u8 command[13] = { 0, 0, 6, 0xce, control->command, 0 };
+	int size = 8;
 	u16 checksum;
 
-	if (control->command == 0xa4) {
+	if (control->command == 16) {
+		/* The edge grid starts with four neutral values. */
+		size = 13;
+		command[2] = 11;
+		put_unaligned_le16(0xe9, command + 11);
+	} else if (control->command == 0xa4) {
 		size = 7;
 		command[2] = 5;
 		command[3] = 0xa4;
@@ -285,55 +293,73 @@ static int thp_control_send(struct thp_control *control, int value)
 	}
 	return thp_notify(control->thp, 1, command, size);
 }
-/* Stock charge_mode_work/first_charger_mode use usb ONLINE and AF packets. */
+/* Caller holds bus_lock. Submit the complete mode set before returning ready. */
+static void thp_restore_modes(struct goodix_thp *thp)
+{
+	static const u8 commands[] = { 15, 16, 14, 17, 18, 0xa4, 19 };
+	struct thp_control control = { .thp = thp };
+	bool retry = false;
+	int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(commands); i++) {
+		control.command = commands[i];
+		control.value = 0;
+		for (j = 0; j < ARRAY_SIZE(thp_controls); j++) {
+			if (thp_controls[j].command == control.command) {
+				control.value = thp_controls[j].value;
+				break;
+			}
+		}
+		if (thp_control_send(&control, control.value))
+			retry = true;
+	}
+	thp->restore_modes = retry;
+	if (retry)
+		mod_delayed_work(system_wq, &thp->mode_work, HZ);
+}
+/* Caller holds bus_lock. Force submission after controller initialization. */
+static bool thp_charger_mode(struct goodix_thp *thp, bool force)
+{
+	struct power_supply *usb;
+	union power_supply_propval online;
+	u8 packet[7] = { 0, 0, 5, 0xaf, 0, 0xb4, 0 };
+	int ret;
+
+	if (force)
+		thp->charger_sent = -1;
+	usb = power_supply_get_by_name("usb");
+	if (!usb)
+		return true;
+	ret = power_supply_get_property(usb, POWER_SUPPLY_PROP_ONLINE, &online);
+	power_supply_put(usb);
+	if (ret)
+		return true;
+	online.intval = !!online.intval;
+	if (!force && thp->charger_sent == online.intval)
+		return false;
+	packet[4] = online.intval;
+	packet[5] += online.intval;
+	ret = thp_notify(thp, 1, packet, sizeof(packet));
+	if (!ret)
+		thp->charger_sent = online.intval;
+	return !!ret;
+}
+/* Charger events and failed mode submissions use deferred retries. */
 static void thp_mode_work(struct work_struct *work)
 {
 	struct goodix_thp *thp = container_of(to_delayed_work(work),
 					struct goodix_thp, mode_work);
-	struct power_supply *usb;
-	union power_supply_propval online;
-	u8 packet[7] = { 0, 0, 5, 0xaf, 0, 0xb4, 0 };
 	bool retry = false, replay;
-	int i, ret;
 
 	mutex_lock(&thp->bus_lock);
 	if (thp->dead || thp->pm_suspended || !thp->ready ||
 	    !thp->hal_ready || thp->state)
 		goto unlock;
 	replay = thp->restore_modes;
-	if (replay) {
-		for (i = 0; i < ARRAY_SIZE(thp_controls); i++) {
-			struct thp_control *control = &thp_controls[i];
-
-			if (!control->valid || control->command == 0xa6 ||
-			    control->command == 0xa7)
-				continue;
-			if (thp_control_send(control, control->value))
-				retry = true;
-		}
-		thp->restore_modes = retry;
-		thp->charger_sent = -1;
-	}
-	usb = power_supply_get_by_name("usb");
-	if (!usb) {
+	if (replay)
+		thp_restore_modes(thp);
+	if (thp_charger_mode(thp, replay))
 		retry = true;
-		goto unlock;
-	}
-	ret = power_supply_get_property(usb, POWER_SUPPLY_PROP_ONLINE, &online);
-	power_supply_put(usb);
-	if (ret) {
-		retry = true;
-		goto unlock;
-	}
-	online.intval = !!online.intval;
-	if (thp->charger_sent != online.intval) {
-		packet[4] = online.intval;
-		packet[5] += online.intval;
-		if (thp_notify(thp, 1, packet, sizeof(packet)))
-			retry = true;
-		else
-			thp->charger_sent = online.intval;
-	}
 unlock:
 	if (retry && !thp->dead && !thp->pm_suspended)
 		mod_delayed_work(system_wq, &thp->mode_work, HZ);
@@ -403,10 +429,8 @@ static ssize_t thp_control_write(struct file *file, const char __user *buffer,
 	} else {
 		ret = thp_control_send(control, value);
 	}
-	if (!ret) {
+	if (!ret)
 		WRITE_ONCE(control->value, value);
-		control->valid = true;
-	}
 	mutex_unlock(&thp->bus_lock);
 	return ret ?: count;
 }
@@ -430,7 +454,6 @@ static int thp_controls_create(struct goodix_thp *thp)
 
 	for (i = 0; i < ARRAY_SIZE(thp_controls); i++) {
 		thp_controls[i].thp = thp;
-		thp_controls[i].valid = false;
 		thp_controls[i].value = 0;
 		thp_controls[i].entry = proc_create_data(thp_controls[i].name,
 			0660, NULL, &thp_control_ops, &thp_controls[i]);
@@ -1014,7 +1037,7 @@ static irqreturn_t thp_irq(int irq, void *data)
 	int length;
 
 	mutex_lock(&thp->bus_lock);
-	if (thp->dead)
+	if (thp->dead || thp->reset_low)
 		goto unlock;
 	if (thp->pm_suspended) {
 		/* Do not block suspend_device_irqs() in synchronize_irq(). */
@@ -1216,10 +1239,6 @@ static int thp_reinit(struct goodix_thp *thp)
 		ret = -EBUSY;
 		goto out;
 	}
-	if (thp->irq_enabled) {
-		disable_irq(thp->irq);
-		thp->irq_enabled = false;
-	}
 	mutex_lock(&thp->bus_lock);
 	if (thp->wake_enabled) {
 		disable_irq_wake(thp->irq);
@@ -1236,8 +1255,6 @@ static int thp_reinit(struct goodix_thp *thp)
 		thp->hal_ready = false;
 		thp->restore_modes = true;
 		thp->state = thp->state_changed = 0;
-		thp_clear_frames(thp);
-		thp_release_inputs(thp);
 	}
 	mutex_unlock(&thp->bus_lock);
 out:
@@ -1298,8 +1315,9 @@ static int thp_sleep_locked(struct goodix_thp *thp, bool suspend)
 		msleep(200);
 		thp_clear_frames(thp);
 		thp->state = 0;
-		thp->restore_modes = true;
-		mod_delayed_work(system_wq, &thp->mode_work, 0);
+		thp_restore_modes(thp);
+		if (thp_charger_mode(thp, true))
+			mod_delayed_work(system_wq, &thp->mode_work, HZ);
 	}
 	thp->state_changed = 1;
 unlock:
@@ -1537,8 +1555,9 @@ static long thp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				thp->esd_enabled = true;
 				mod_delayed_work(system_wq, &thp->esd_work, 3 * HZ);
 			}
-			thp->restore_modes = true;
-			mod_delayed_work(system_wq, &thp->mode_work, 0);
+			if (thp_charger_mode(thp, true))
+				mod_delayed_work(system_wq, &thp->mode_work, HZ);
+			thp_restore_modes(thp);
 		} else if (message.command == 102) {
 			if (message.size < sizeof(thp->pen_mac))
 				ret = -EINVAL;
@@ -1600,6 +1619,7 @@ static long thp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case 0x4004b802:
 		gpiod_set_raw_value_cansleep(thp->reset, !!arg);
+		thp->reset_low = !arg;
 		break;
 	case 0x4004b80d:
 		if (!arg || arg > 30000000) {
