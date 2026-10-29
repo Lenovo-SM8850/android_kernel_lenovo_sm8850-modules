@@ -1945,7 +1945,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		// parse and handle pen report
 		pen_format_id = point_data[66];
 		if (pen_format_id != 0xFF) {
-			if (pen_format_id == 0x01) {
+			if (pen_format_id == 0x01 || pen_format_id == 0x02) {
 #if NVT_DPR_SWITCH
 				ts->stylus_event_flag = true;
 #endif
