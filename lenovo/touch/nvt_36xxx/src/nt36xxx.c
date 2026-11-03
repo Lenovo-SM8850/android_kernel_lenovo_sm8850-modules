@@ -1959,8 +1959,8 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 					goto XFER_ERROR;
 				pen_pressure = (uint32_t)(point_data[71] << 8) +
 					       (uint32_t)(point_data[72]);
-				pen_tilt_x = (int32_t)point_data[73];
-				pen_tilt_y = (int32_t)point_data[74];
+				pen_tilt_x = -(int8_t)point_data[74];
+				pen_tilt_y = (int8_t)point_data[73];
 				pen_distance = (uint32_t)(point_data[75] << 8) +
 					       (uint32_t)(point_data[76]);
 				pen_btn1 = (uint32_t)(point_data[77] & 0x01);
