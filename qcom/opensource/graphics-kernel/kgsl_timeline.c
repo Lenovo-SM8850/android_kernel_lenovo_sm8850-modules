@@ -226,7 +226,6 @@ static const struct dma_fence_ops timeline_fence_ops = {
 	.signaled = timeline_fence_signaled,
 	.release = timeline_fence_release,
 	.enable_signaling = timeline_fence_enable_signaling,
-	.use_64bit_seqno = true,
 };
 
 static void kgsl_timeline_add_fence(struct kgsl_timeline *timeline,
@@ -326,7 +325,7 @@ struct dma_fence *kgsl_timeline_fence_alloc(struct kgsl_timeline *timeline,
 		return ERR_PTR(-ENOENT);
 	}
 
-	dma_fence_init(&fence->base, &timeline_fence_ops,
+	dma_fence_init64(&fence->base, &timeline_fence_ops,
 		&timeline->lock, timeline->context, seqno);
 
 	INIT_LIST_HEAD(&fence->node);
