@@ -1300,6 +1300,7 @@ struct msm_drm_private {
 	 */
 	struct list_head inactive_list;
 	struct mutex mm_lock;
+	struct mutex gem_lock;
 
 	struct workqueue_struct *wq;
 
@@ -1913,6 +1914,13 @@ int msm_drm_unregister_component(struct drm_device *dev, struct notifier_block *
  * @event: defined in msm_component_event
  */
 int msm_drm_notify_components(struct drm_device *dev, enum msm_component_event event);
+
+static inline struct mutex *msm_gem_mutex(struct drm_device *dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+
+	return &priv->gem_lock;
+}
 
 #if (KERNEL_VERSION(6, 13, 0) <= LINUX_VERSION_CODE)
 /**
