@@ -648,11 +648,8 @@ static bool dsi_display_validate_reg_read(struct dsi_panel *panel)
 	for (j = 0; j < config->groups; ++j) {
 		for (i = 0; i < len; ++i) {
 			if (config->return_buf[i] !=
-				config->status_value[group + i]) {
-				DRM_ERROR("mismatch: 0x%x\n",
-						config->return_buf[i]);
+				config->status_value[group + i])
 				break;
-			}
 		}
 
 		if (i == len)
@@ -660,6 +657,8 @@ static bool dsi_display_validate_reg_read(struct dsi_panel *panel)
 		group += len;
 	}
 
+	DRM_ERROR("Panel status did not match any expected group: %*ph\n",
+			min(len, 64), config->return_buf);
 	return false;
 }
 
