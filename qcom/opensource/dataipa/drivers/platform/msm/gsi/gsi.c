@@ -35,6 +35,7 @@
 #define GSI_START_CMD_TIMEOUT_MS 1000
 #define GSI_CMD_POLL_CNT 5
 #define GSI_STOP_CMD_TIMEOUT_MS 200
+#define GSI_STOP_IN_PROC_WAIT_MS 5
 #define GSI_MAX_CH_LOW_WEIGHT 15
 #define GSI_IRQ_STORM_THR 5
 #define GSI_FC_MAX_TIMEOUT 5
@@ -3447,6 +3448,7 @@ int gsi_start_channel(unsigned long chan_hdl)
 	enum gsi_ch_cmd_opcode op = GSI_CH_START;
 	uint32_t val;
 	struct gsihal_reg_ee_n_gsi_ch_cmd ch_cmd;
+	struct gsihal_reg_ch_k_cntxt_0 ch_k_cntxt_0;
 	struct gsi_chan_ctx *ctx;
 
 	if (!gsi_ctx) {
@@ -3461,19 +3463,35 @@ int gsi_start_channel(unsigned long chan_hdl)
 
 	ctx = &gsi_ctx->chan[chan_hdl];
 
-	if (ctx->state == GSI_CHAN_STATE_STARTED) {
-		GSIDBG("chan_hdl=%lu already in started state\n", chan_hdl);
+	mutex_lock(&gsi_ctx->mlock);
+	gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+		gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+	ctx->state = ch_k_cntxt_0.chstate;
+
+	if (ctx->state == GSI_CHAN_STATE_STARTED ||
+		ctx->state == GSI_CHAN_STATE_FLOW_CONTROL) {
+		GSIDBG("chan_hdl=%lu already in started state (%u)\n",
+			chan_hdl, ctx->state);
+		mutex_unlock(&gsi_ctx->mlock);
 		return GSI_STATUS_SUCCESS;
+	}
+
+	if (ctx->state == GSI_CHAN_STATE_STOP_IN_PROC) {
+		wait_for_completion_timeout(&ctx->compl,
+			msecs_to_jiffies(GSI_STOP_IN_PROC_WAIT_MS));
+		gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+			gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+		ctx->state = ch_k_cntxt_0.chstate;
 	}
 
 	if (ctx->state != GSI_CHAN_STATE_ALLOCATED &&
 		ctx->state != GSI_CHAN_STATE_STOP_IN_PROC &&
 		ctx->state != GSI_CHAN_STATE_STOPPED) {
 		GSIERR("bad state %d\n", ctx->state);
+		mutex_unlock(&gsi_ctx->mlock);
 		return -GSI_STATUS_UNSUPPORTED_OP;
 	}
 
-	mutex_lock(&gsi_ctx->mlock);
 	reinit_completion(&ctx->compl);
 
 	/* check if INTSET is in IRQ mode for GPI channel */
@@ -3497,6 +3515,13 @@ int gsi_start_channel(unsigned long chan_hdl)
 
 	if (ctx->state != GSI_CHAN_STATE_STARTED &&
 		ctx->state != GSI_CHAN_STATE_FLOW_CONTROL) {
+		gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+			gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+		ctx->state = ch_k_cntxt_0.chstate;
+	}
+
+	if (ctx->state != GSI_CHAN_STATE_STARTED &&
+		ctx->state != GSI_CHAN_STATE_FLOW_CONTROL) {
 		/*
 		 * Hardware returned unexpected status, unexpected
 		 * hardware state.
@@ -3504,7 +3529,9 @@ int gsi_start_channel(unsigned long chan_hdl)
 		GSIERR("chan=%lu timed out, unexpected state=%u\n",
 			chan_hdl, ctx->state);
 		gsi_dump_ch_info(chan_hdl);
-		GSI_ASSERT();
+		WARN_ON_ONCE(1);
+		mutex_unlock(&gsi_ctx->mlock);
+		return -GSI_STATUS_TIMED_OUT;
 	}
 
 	GSIDBG("GSI Channel=%lu Start success\n", chan_hdl);
@@ -3647,6 +3674,7 @@ int gsi_stop_channel(unsigned long chan_hdl)
 	int res;
 	uint32_t val;
 	struct gsihal_reg_ee_n_gsi_ch_cmd ch_cmd;
+	struct gsihal_reg_ch_k_cntxt_0 ch_k_cntxt_0;
 	struct gsi_chan_ctx *ctx;
 	unsigned long flags;
 
@@ -3662,20 +3690,24 @@ int gsi_stop_channel(unsigned long chan_hdl)
 
 	ctx = &gsi_ctx->chan[chan_hdl];
 
+	mutex_lock(&gsi_ctx->mlock);
+	gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+		gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+	ctx->state = ch_k_cntxt_0.chstate;
+
 	if (ctx->state == GSI_CHAN_STATE_STOPPED) {
 		GSIDBG("chan_hdl=%lu already stopped\n", chan_hdl);
-		return GSI_STATUS_SUCCESS;
+		goto done;
 	}
 
 	if (ctx->state != GSI_CHAN_STATE_STARTED &&
+		ctx->state != GSI_CHAN_STATE_FLOW_CONTROL &&
 		ctx->state != GSI_CHAN_STATE_STOP_IN_PROC &&
 		ctx->state != GSI_CHAN_STATE_ERROR) {
 		GSIERR("bad state %d\n", ctx->state);
-		return -GSI_STATUS_UNSUPPORTED_OP;
+		res = -GSI_STATUS_UNSUPPORTED_OP;
+		goto free_lock;
 	}
-
-	mutex_lock(&gsi_ctx->mlock);
-	reinit_completion(&ctx->compl);
 
 	/* check if INTSET is in IRQ mode for GPI channel */
 	val = gsihal_read_reg_n(GSI_EE_n_CNTXT_INTSET, gsi_ctx->per.ee);
@@ -3685,6 +3717,31 @@ int gsi_stop_channel(unsigned long chan_hdl)
 		GSIERR("GSI_EE_n_CNTXT_INTSET %d\n", val);
 		BUG();
 	}
+
+	/*
+	 * On GSI v3+/IPA v5.5, a single GSI_CH_STOP first raises CH_CTRL IRQ
+	 * with STOP_IN_PROC while hardware drains in-flight transfers, and
+	 * then raises a second CH_CTRL IRQ with STOPPED (~20-200 us later).
+	 * Wait for the drain completion before ever re-issuing GSI_CH_STOP,
+	 * and always synchronize completion reinit with hardware CH_k_CNTXT_0
+	 * so we never send GSI_CH_STOP to an already-STOPPED channel.
+	 */
+	if (ctx->state == GSI_CHAN_STATE_STOP_IN_PROC) {
+		wait_for_completion_timeout(&ctx->compl,
+			msecs_to_jiffies(GSI_STOP_IN_PROC_WAIT_MS));
+		gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+			gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+		ctx->state = ch_k_cntxt_0.chstate;
+		if (ctx->state == GSI_CHAN_STATE_STOPPED)
+			goto done;
+	}
+
+	reinit_completion(&ctx->compl);
+	gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+		gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+	ctx->state = ch_k_cntxt_0.chstate;
+	if (ctx->state == GSI_CHAN_STATE_STOPPED)
+		goto done;
 
 	gsi_ctx->ch_dbg[chan_hdl].ch_stop++;
 	ch_cmd.chid = chan_hdl;
@@ -3697,21 +3754,30 @@ int gsi_stop_channel(unsigned long chan_hdl)
 		ctx,
 		GSI_STOP_CMD_TIMEOUT_MS, op);
 
+	if (ctx->state == GSI_CHAN_STATE_STOP_IN_PROC) {
+		wait_for_completion_timeout(&ctx->compl,
+			msecs_to_jiffies(GSI_STOP_IN_PROC_WAIT_MS));
+		gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+			gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+		ctx->state = ch_k_cntxt_0.chstate;
+	}
+
 	if (ctx->state != GSI_CHAN_STATE_STOPPED &&
 		ctx->state != GSI_CHAN_STATE_STOP_IN_PROC) {
 		GSIERR("chan=%lu unexpected state=%u\n", chan_hdl, ctx->state);
 		gsi_dump_ch_info(chan_hdl);
+		WARN_ON_ONCE(1);
 		res = -GSI_STATUS_BAD_STATE;
-		BUG();
 		goto free_lock;
 	}
 
 	if (ctx->state == GSI_CHAN_STATE_STOP_IN_PROC) {
-		GSIERR("chan=%lu busy try again\n", chan_hdl);
+		GSIDBG("chan=%lu stop in progress, retry later\n", chan_hdl);
 		res = -GSI_STATUS_AGAIN;
 		goto free_lock;
 	}
 
+done:
 	/* If channel is stopped succesfully and has an event with IRQ type MSI
 		- clear IEOB */
 	if (ctx->evtr && ctx->evtr->props.intr == GSI_INTR_MSI) {
@@ -3807,6 +3873,7 @@ int gsi_reset_channel(unsigned long chan_hdl)
 	enum gsi_ch_cmd_opcode op = GSI_CH_RESET;
 	int res;
 	struct gsihal_reg_ee_n_gsi_ch_cmd ch_cmd;
+	struct gsihal_reg_ch_k_cntxt_0 ch_k_cntxt_0;
 	struct gsi_chan_ctx *ctx;
 	bool reset_done = false;
 	uint32_t retry_cnt = 0;
@@ -3823,18 +3890,33 @@ int gsi_reset_channel(unsigned long chan_hdl)
 
 	ctx = &gsi_ctx->chan[chan_hdl];
 
+	mutex_lock(&gsi_ctx->mlock);
+	gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+		gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+	ctx->state = ch_k_cntxt_0.chstate;
+
 	/*
 	 * In WDI3 case, if SAP enabled but no client connected,
 	 * GSI will be in allocated state. When SAP disabled,
 	 * gsi_reset_channel will be called and reset is needed.
+	 * During pipe teardown, also allow recovering channels stuck in
+	 * STOP_IN_PROC or ERROR.
 	 */
 	if (ctx->state != GSI_CHAN_STATE_STOPPED &&
-		ctx->state != GSI_CHAN_STATE_ALLOCATED) {
+		ctx->state != GSI_CHAN_STATE_ALLOCATED &&
+		ctx->state != GSI_CHAN_STATE_STOP_IN_PROC &&
+		ctx->state != GSI_CHAN_STATE_ERROR) {
 		GSIERR("bad state %d\n", ctx->state);
+		mutex_unlock(&gsi_ctx->mlock);
 		return -GSI_STATUS_UNSUPPORTED_OP;
 	}
 
-	mutex_lock(&gsi_ctx->mlock);
+	if (ctx->state == GSI_CHAN_STATE_STOP_IN_PROC ||
+		ctx->state == GSI_CHAN_STATE_ERROR) {
+		GSIERR("chan_hdl=%lu resetting from state=%u\n",
+			chan_hdl, ctx->state);
+		usleep_range(GSI_RESET_WA_MIN_SLEEP, GSI_RESET_WA_MAX_SLEEP);
+	}
 
 reset:
 	reinit_completion(&ctx->compl);
@@ -3852,6 +3934,11 @@ reset:
 
 revrfy_chnlstate:
 	if (ctx->state != GSI_CHAN_STATE_ALLOCATED) {
+		gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+			gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+		ctx->state = ch_k_cntxt_0.chstate;
+	}
+	if (ctx->state != GSI_CHAN_STATE_ALLOCATED) {
 		GSIERR("chan_hdl=%lu unexpected state=%u\n", chan_hdl,
 				ctx->state);
 		/* GSI register update state not sync with gsi channel
@@ -3867,7 +3954,10 @@ revrfy_chnlstate:
 		 * Hardware returned incorrect state, unexpected
 		 * hardware state.
 		 */
-		GSI_ASSERT();
+		gsi_dump_ch_info(chan_hdl);
+		WARN_ON_ONCE(1);
+		mutex_unlock(&gsi_ctx->mlock);
+		return -GSI_STATUS_BAD_STATE;
 	}
 
 	/* Hardware issue fixed from GSI 2.0 and no need for the WA */
