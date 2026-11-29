@@ -7244,11 +7244,16 @@ void ipa3_disable_clks(void)
 		&& (ipa3_ctx->gsi_status && ipa3_ctx->gsi_dev_hdl)) {
 		type = gsi_pending_irq_type();
 		if (type) {
-			IPAERR("unexpected gsi irq type: %d\n", type);
-			/* increase ipa3_active_clients for smp2p response */
-			atomic_inc(&ipa3_ctx->ipa3_active_clients.cnt);
+			IPAERR_RL("pending gsi irq type 0x%x during clk disable, deferring\n",
+				type);
 			atomic_set(&ipa3_ctx->ipa_clk_vote, 1);
-			ipa_assert();
+			ipa3_suspend_apps_pipes(false);
+			if (queue_delayed_work(ipa3_ctx->power_mgmt_wq,
+					&ipa_dec_clients_disable_clks_on_wq_work,
+					IPA_SUSPEND_BUSY_TIMEOUT))
+				atomic_inc(&ipa3_ctx->ipa3_active_clients.cnt);
+			WARN_ON_ONCE(1);
+			return;
 		}
 	}
 
@@ -7597,9 +7602,13 @@ static void ipa_dec_clients_disable_clks_on_wq(struct work_struct *work)
 
 static void ipa_inc_clients_enable_clks_on_wq(struct work_struct *work)
 {
-	ipa3_enable_clks();
-	IPAERR("unexpected clk access, clock on IPA to save reg");
-	ipa_assert();
+	IPAERR_RL("unexpected clk access, waking IPA to service GSI IRQ\n");
+	WARN_ON_ONCE(1);
+	ipa3_inc_client_enable_clks_no_log();
+	if (!queue_delayed_work(ipa3_ctx->power_mgmt_wq,
+			&ipa_dec_clients_disable_clks_on_wq_work,
+			IPA_SUSPEND_BUSY_TIMEOUT))
+		__ipa3_dec_client_disable_clks();
 }
 
 /**
