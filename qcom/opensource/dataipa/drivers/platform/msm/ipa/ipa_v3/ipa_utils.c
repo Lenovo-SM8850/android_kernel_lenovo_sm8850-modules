@@ -12915,7 +12915,8 @@ static int __ipa_stop_gsi_channel(u32 clnt_hdl)
 			IPA_GSI_CHANNEL_STOP_SLEEP_MAX_USEC);
 	}
 
-	IPAERR("Failed  to stop GSI channel with retries\n");
+	IPAERR_RL("Failed to stop GSI channel %lu after retries: %d\n",
+		ep->gsi_chan_hdl, res);
 	return res;
 }
 
@@ -12984,14 +12985,17 @@ static int _ipa_suspend_resume_pipe(enum ipa_client_type client, bool suspend)
 	if (suspend) {
 		res = __ipa_stop_gsi_channel(ipa_ep_idx);
 		if (res) {
-			IPAERR("failed to stop LAN channel\n");
-			ipa_assert();
+			IPAERR_RL("failed to stop pipe %d (client %d, ch %lu) for suspend: %d\n",
+				ipa_ep_idx, client, ep->gsi_chan_hdl, res);
+			return -EAGAIN;
 		}
 	} else {
 		res = gsi_start_channel(ep->gsi_chan_hdl);
 		if (res) {
-			IPAERR("failed to start LAN channel\n");
-			ipa_assert();
+			IPAERR("failed to start pipe %d (client %d, ch %lu) on resume: %d\n",
+				ipa_ep_idx, client, ep->gsi_chan_hdl, res);
+			WARN_ON_ONCE(1);
+			return res;
 		}
 	}
 

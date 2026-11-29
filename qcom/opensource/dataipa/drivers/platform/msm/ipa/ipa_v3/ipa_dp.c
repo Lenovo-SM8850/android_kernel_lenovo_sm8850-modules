@@ -2088,9 +2088,17 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	}
 
 	if (result != GSI_STATUS_SUCCESS) {
-		IPAERR("GSI stop chan err: %d.\n", result);
-		ipa_assert();
-		return result;
+		if (result == -GSI_STATUS_AGAIN ||
+		    result == -GSI_STATUS_TIMED_OUT) {
+			IPAERR("GSI stop chan err %d on ep %u, continuing teardown to reset\n",
+				result, clnt_hdl);
+		} else {
+			IPAERR("GSI stop chan err: %d.\n", result);
+			WARN_ON_ONCE(1);
+			if (!ep->keep_ipa_awake)
+				IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
+			return result;
+		}
 	}
 
 	/* Wait untill end point moving to interrupt mode before teardown */
@@ -2176,7 +2184,9 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	result = ipa3_reset_gsi_channel(clnt_hdl);
 	if (result != GSI_STATUS_SUCCESS) {
 		IPAERR("Failed to reset chan: %d.\n", result);
-		ipa_assert();
+		WARN_ON_ONCE(1);
+		if (!ep->keep_ipa_awake)
+			IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
 		return result;
 	}
 	dma_free_coherent(ipa3_ctx->pdev,
@@ -2186,7 +2196,9 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	result = gsi_dealloc_channel(ep->gsi_chan_hdl);
 	if (result != GSI_STATUS_SUCCESS) {
 		IPAERR("Failed to dealloc chan: %d.\n", result);
-		ipa_assert();
+		WARN_ON_ONCE(1);
+		if (!ep->keep_ipa_awake)
+			IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
 		return result;
 	}
 
@@ -2197,7 +2209,8 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	} else if (ep->gsi_evt_ring_hdl != ~0) {
 		result = gsi_reset_evt_ring(ep->gsi_evt_ring_hdl);
 		if (WARN(result != GSI_STATUS_SUCCESS, "reset evt %d", result)) {
-			ipa_assert();
+			if (!ep->keep_ipa_awake)
+				IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
 			return result;
 		}
 
@@ -2297,9 +2310,15 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 	}
 
 	if (result != GSI_STATUS_SUCCESS) {
-		IPAERR("GSI stop chan err: %d.\n", result);
-		ipa_assert();
-		return result;
+		if (result == -GSI_STATUS_AGAIN ||
+		    result == -GSI_STATUS_TIMED_OUT) {
+			IPAERR("GSI stop chan err %d on ep %u, continuing teardown to reset\n",
+				result, clnt_hdl);
+		} else {
+			IPAERR("GSI stop chan err: %d.\n", result);
+			WARN_ON_ONCE(1);
+			return result;
+		}
 	}
 
 	/* Wait for any pending irqs */
@@ -2312,7 +2331,7 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 	result = ipa3_reset_gsi_channel(clnt_hdl);
 	if (result != GSI_STATUS_SUCCESS) {
 		IPAERR("Failed to reset chan: %d.\n", result);
-		ipa_assert();
+		WARN_ON_ONCE(1);
 		return result;
 	}
 	dma_free_coherent(ipa3_ctx->pdev,
@@ -2322,7 +2341,7 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 	result = gsi_dealloc_channel(ep->gsi_chan_hdl);
 	if (result != GSI_STATUS_SUCCESS) {
 		IPAERR("Failed to dealloc chan: %d.\n", result);
-		ipa_assert();
+		WARN_ON_ONCE(1);
 		return result;
 	}
 
