@@ -2292,14 +2292,14 @@ static int spi_cnss_probe(struct spi_device *spi)
 	spi_message_init(&spi_drv->spi_msg1);
 	spi_message_add_tail(&spi_drv->spi_xfer1, &spi_drv->spi_msg1);
 
-	spi_drv->kwriter = kthread_create_worker(0, "kthread_spi_cnss_writer");
+	spi_drv->kwriter = kthread_run_worker(0, "kthread_spi_cnss_writer");
 	if (IS_ERR(spi_drv->kwriter)) {
 		SPI_CNSS_ERR(spi_drv, "%s failed to create writer worker thread",__func__);
 		return PTR_ERR(spi_drv->kwriter);
 	}
 	kthread_init_work(&spi_drv->send_msg, spi_cnss_send_msg);
 
-	spi_drv->kreader = kthread_create_worker(0, "kthread_spi_cnss_reader");
+	spi_drv->kreader = kthread_run_worker(0, "kthread_spi_cnss_reader");
 	if (IS_ERR(spi_drv->kreader)) {
 		SPI_CNSS_ERR(spi_drv, "%s failed to create reader worker thread",__func__);
 		return PTR_ERR(spi_drv->kreader);

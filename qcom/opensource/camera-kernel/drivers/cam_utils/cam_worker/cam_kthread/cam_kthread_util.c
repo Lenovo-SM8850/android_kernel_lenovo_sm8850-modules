@@ -416,7 +416,7 @@ int cam_kthread_create(char *name, int32_t num_tasks,
 	CAM_DBG(CAM_WORKER, "Create kthread %s, num_task: %d, kthread context: %d",
 		buf, num_tasks, in_irq);
 
-	cam_kthread->job = kthread_create_worker(0, buf);
+	cam_kthread->job = kthread_run_worker(0, buf);
 	if (IS_ERR(cam_kthread->job)) {
 		rc = PTR_ERR(cam_kthread->job);
 		CAM_ERR(CAM_WORKER, "Kthread job creation failed, err code: %d", rc);
