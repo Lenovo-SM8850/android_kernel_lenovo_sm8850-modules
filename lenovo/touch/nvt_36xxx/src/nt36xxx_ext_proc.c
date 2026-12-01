@@ -1160,7 +1160,7 @@ static const struct file_operations nvt_edge_grid_zone_fops = {
  */
 int32_t nvt_game_mode_set(uint8_t status)
 {
-	static const uint8_t modes[] = {0, 2, 3, 1, 6, 4, 5};
+	static const uint8_t modes[] = {0, 2, 6, 6, 6, 4, 5};
 	uint8_t command[] = {GAME_MODE_PALM_CMD, status};
 
 	if (status < ARRAY_SIZE(modes))
