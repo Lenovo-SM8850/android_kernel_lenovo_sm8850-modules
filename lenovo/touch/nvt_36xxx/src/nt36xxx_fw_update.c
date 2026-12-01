@@ -889,6 +889,7 @@ int32_t nvt_update_firmware(char *firmware_name)
 	}
 
 	/* download firmware process */
+	ts->fw_loaded = false;
 	if (ts->hw_crc)
 		ret = nvt_download_firmware_hw_crc();
 	else
@@ -903,6 +904,7 @@ int32_t nvt_update_firmware(char *firmware_name)
 #if NVT_SET_CHARGER
 	ts->fw_update_stat = 1;
 #endif
+	ts->fw_loaded = true;
 	/* Get FW Info */
 	ret = nvt_get_fw_info();
 	if (ret) {

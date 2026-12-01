@@ -275,6 +275,7 @@ struct nvt_ts_data {
 	int usb_plug_status;
 	int fw_update_stat;
 #endif
+	bool fw_loaded;
 
 #ifdef CONFIG_MTK_SPI
 	struct mt_chip_conf spi_ctrl;

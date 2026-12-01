@@ -975,7 +975,11 @@ static int32_t nvt_cmd_store(uint8_t *command, uint8_t len)
 
 	if (mutex_lock_interruptible(&ts->lock))
 		return -ERESTARTSYS;
-	ret = nvt_cmd_store_locked(command, len);
+	/* The controller runs no firmware until the first download. */
+	if (ts->fw_loaded)
+		ret = nvt_cmd_store_locked(command, len);
+	else
+		ret = -EAGAIN;
 	mutex_unlock(&ts->lock);
 	return ret;
 }
