@@ -1650,7 +1650,7 @@ static int thqspi_probe(struct spi_device *spi)
 	mutex_init(&thqspi_drv->mem_lock);
 	mutex_init(&thqspi_drv->sleep_lock);
 
-	thqspi_drv->kreader = kthread_create_worker(0, "kthread_thqspi_reader");
+	thqspi_drv->kreader = kthread_run_worker(0, "kthread_thqspi_reader");
 	if (IS_ERR(thqspi_drv->kreader)) {
 		THQSPI_ERR(thqspi_drv, "%s failed to create reader worker thread", __func__);
 		return PTR_ERR(thqspi_drv->kreader);
