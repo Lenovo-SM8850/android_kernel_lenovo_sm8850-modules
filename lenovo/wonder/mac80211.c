@@ -868,8 +868,8 @@ static int wonder_force_set_mac(struct wonder_data *wonder, struct ieee80211_vif
 #else
 	ether_addr_copy((u8 *)vif->bss_conf.bssid, vif->addr);
 #endif
-	wonder_info("Set physical mac address %pM to virtual interface %s\n",
-			 pdev->dev_addr, vdev->name);
+	wonder_info("Set physical mac address to virtual interface %s\n",
+			 vdev->name);
 	return 0;
 }
 
@@ -1151,7 +1151,7 @@ void *wonder_mac80211_init(void)
 
 	eth_random_addr(random_mac_addr);
 	SET_IEEE80211_PERM_ADDR(hw, random_mac_addr);
-	wonder_info("Set MAC addrs from wlan0: %pM\n", random_mac_addr);
+	wonder_info("Set MAC addrs from wlan0\n");
 
 	hw->extra_tx_headroom = 0; /* The frame is fully formed by mac80211 */
 
