@@ -1230,6 +1230,8 @@ AW_REQUEST(int, input_playback, (struct input_dev *dev, int effect_id, int val),
 	if (val > 0) {
 		aw_haptic->state = 1;
 	} else {
+		/* The stop work must not clear a playback queued behind it. */
+		aw_haptic->state = 0;
 		queue_work(aw_haptic->work_queue, &aw_haptic->stop_work);
 		return 0;
 	}
