@@ -1528,6 +1528,39 @@ static void cam_actuator_haptic_poweroff(struct work_struct *work)
 	spin_unlock_irqrestore(&haptic_event_lock, flags);
 }
 
+/*
+ * Each motor notifies from its own work right before its GO, so a wait here
+ * delays that motor alone. The parking work holds both locks for the whole
+ * lens move; give up after about 10 ms. With a sensor in use the camera owns
+ * the rails; otherwise report them as off, which only schedules a parking
+ * that rechecks everything under the locks.
+ */
+static bool cam_actuator_haptic_rails_enabled(void)
+{
+	bool enabled = false;
+	int tries = 0;
+
+	for (;;) {
+		if (mutex_trylock(&haptic_camera_lock)) {
+			if (!haptic_actuator) {
+				mutex_unlock(&haptic_camera_lock);
+				return false;
+			}
+			if (mutex_trylock(&haptic_actuator->actuator_mutex))
+				break;
+			mutex_unlock(&haptic_camera_lock);
+		}
+		if (++tries > 10)
+			return READ_ONCE(haptic_sensor_users) != 0;
+		usleep_range(500, 1000);
+	}
+	/* The haptic notifier is SRCU; keep regulator reads outside the spinlock. */
+	enabled = cam_soc_util_regulators_enabled(&haptic_actuator->soc_info) == 2;
+	mutex_unlock(&haptic_actuator->actuator_mutex);
+	mutex_unlock(&haptic_camera_lock);
+	return enabled;
+}
+
 static int cam_actuator_haptic_callback(struct notifier_block *nb,
 				      unsigned long action, void *ptr)
 {
@@ -1540,21 +1573,14 @@ static int cam_actuator_haptic_callback(struct notifier_block *nb,
 	/* Cancel a pending release before checking the shared rails. */
 	if (action == 1 && (data->duration >= 200 ||
 	    (data->mode == 2 && data->duration == 0))) {
-		bool rails_enabled = false;
+		bool parking;
 
 		spin_lock_irqsave(&haptic_event_lock, flags);
 		cancel_delayed_work(&haptic_poweroff_work);
+		parking = haptic_moving;
 		spin_unlock_irqrestore(&haptic_event_lock, flags);
-		/* The haptic notifier is SRCU; keep regulator reads outside the spinlock. */
-		mutex_lock(&haptic_camera_lock);
-		if (haptic_actuator) {
-			mutex_lock(&haptic_actuator->actuator_mutex);
-			rails_enabled = cam_soc_util_regulators_enabled(
-				&haptic_actuator->soc_info) == 2;
-			mutex_unlock(&haptic_actuator->actuator_mutex);
-		}
-		mutex_unlock(&haptic_camera_lock);
-		if (rails_enabled)
+		/* A parking in progress powers the rails for this vibration. */
+		if (!parking && cam_actuator_haptic_rails_enabled())
 			return NOTIFY_OK;
 	}
 	spin_lock_irqsave(&haptic_event_lock, flags);
@@ -1590,13 +1616,15 @@ static struct notifier_block cam_actuator_haptic_nb = {
 
 void cam_actuator_haptic_sensor_busy(bool busy)
 {
+	unsigned long flags;
 	bool bound;
 
 	mutex_lock(&haptic_camera_lock);
+	/* The haptic callback reads the count without the lock. */
 	if (busy)
-		haptic_sensor_users++;
+		WRITE_ONCE(haptic_sensor_users, haptic_sensor_users + 1);
 	else if (haptic_sensor_users)
-		haptic_sensor_users--;
+		WRITE_ONCE(haptic_sensor_users, haptic_sensor_users - 1);
 	bound = haptic_actuator != NULL;
 	mutex_unlock(&haptic_camera_lock);
 	if (!busy || !bound)
@@ -1611,6 +1639,10 @@ void cam_actuator_haptic_sensor_busy(bool busy)
 		mutex_unlock(&haptic_actuator->actuator_mutex);
 	}
 	mutex_unlock(&haptic_camera_lock);
+	/* A parking cancelled before it ran would leave the flag set. */
+	spin_lock_irqsave(&haptic_event_lock, flags);
+	haptic_moving = false;
+	spin_unlock_irqrestore(&haptic_event_lock, flags);
 }
 
 int cam_actuator_haptic_bind(struct cam_actuator_ctrl_t *a_ctrl)
