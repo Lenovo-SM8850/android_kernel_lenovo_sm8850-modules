@@ -2250,7 +2250,7 @@ static int _sde_rm_make_dsc_rsvp(struct sde_rm *rm, struct sde_rm_rsvp *rsvp,
 		struct sde_rm_requirements *reqs,
 		struct sde_splash_display *splash_display)
 {
-	int i;
+	int i, prev_cnt = 0;
 	u8 *hw_ids = NULL;
 	u8 prev_dsc[MAX_DATA_PATH_PER_DSIPLAY] = {0,};
 
@@ -2269,9 +2269,14 @@ static int _sde_rm_make_dsc_rsvp(struct sde_rm *rm, struct sde_rm_rsvp *rsvp,
 	 * find if this encoder has previously allocated dsc hw blocks, use same dsc blocks
 	 * if found to avoid switching dsc encoders during each modeset, as currently we
 	 * dont have feasible way of decoupling previously owned dsc blocks by resetting
-	 * respective dsc encoders mux control and flush them from commit path
+	 * respective dsc encoders mux control and flush them from commit path.
+	 * An encoder that now needs more dsc blocks than it owns cannot fill the
+	 * extra slots from that list, so it searches like on its first enable.
 	 */
-	if (!hw_ids && _sde_rm_find_prev_dsc(rm, rsvp, prev_dsc))
+	if (!hw_ids)
+		prev_cnt = _sde_rm_find_prev_dsc(rm, rsvp, prev_dsc);
+
+	if (prev_cnt && reqs->topology && prev_cnt >= reqs->topology->num_comp_enc)
 		return  _sde_rm_reserve_dsc(rm, rsvp, reqs, prev_dsc);
 	else
 		return  _sde_rm_reserve_dsc(rm, rsvp, reqs, hw_ids);
