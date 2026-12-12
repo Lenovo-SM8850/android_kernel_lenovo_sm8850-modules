@@ -1031,6 +1031,7 @@ struct ipa3_status_stats {
  */
 struct ipa3_ep_context {
 	int valid;
+	bool resume_pending;
 	enum ipa_client_type client;
 	unsigned long gsi_chan_hdl;
 	unsigned long gsi_evt_ring_hdl;
@@ -1629,6 +1630,7 @@ struct ipa3_uc_dbg_stats {
 };
 
 struct ipa3_active_clients {
+	unsigned int resume_retries;
 	struct mutex mutex;
 	atomic_t cnt;
 	int bus_vote_idx;
@@ -3563,6 +3565,7 @@ int ipa3_set_rt_tuple_mask(int tbl_idx, struct ipahal_reg_hash_tuple *tuple);
 void ipa3_set_resorce_groups_min_max_limits(void);
 void ipa3_set_resorce_groups_config(void);
 int ipa3_suspend_apps_pipes(bool suspend);
+int ipa3_retry_apps_pipes(void);
 void ipa3_force_close_coal(
 	bool close_wan,
 	bool close_lan );

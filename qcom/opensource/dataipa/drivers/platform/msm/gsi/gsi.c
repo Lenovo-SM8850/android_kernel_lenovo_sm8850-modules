@@ -3742,6 +3742,14 @@ int gsi_stop_channel(unsigned long chan_hdl)
 	ctx->state = ch_k_cntxt_0.chstate;
 	if (ctx->state == GSI_CHAN_STATE_STOPPED)
 		goto done;
+	if (gsi_ctx->per.ver >= GSI_VER_3_0 &&
+	    (ctx->props.prot == GSI_CHAN_PROT_GPI ||
+	     ctx->props.prot == GSI_CHAN_PROT_GCI) &&
+	    ctx->state == GSI_CHAN_STATE_STOP_IN_PROC) {
+		/* The first STOP still owns the terminal CH_CTRL interrupt. */
+		res = -GSI_STATUS_AGAIN;
+		goto free_lock;
+	}
 
 	gsi_ctx->ch_dbg[chan_hdl].ch_stop++;
 	ch_cmd.chid = chan_hdl;

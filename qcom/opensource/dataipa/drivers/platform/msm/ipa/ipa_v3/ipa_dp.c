@@ -2022,6 +2022,13 @@ static void delete_avail_tx_wrapper_list(struct ipa3_ep_context *ep)
 	spin_unlock_bh(&ep->sys->spinlock);
 }
 
+static void ipa3_begin_pipe_teardown(struct ipa3_ep_context *ep)
+{
+	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+	ep->resume_pending = false;
+	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
+}
+
 /**
  * ipa_teardown_sys_pipe() - Teardown the GPI pipe and cleanup IPA EP
  * @clnt_hdl:	[in] the handle obtained from ipa_setup_sys_pipe
@@ -2046,6 +2053,7 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	if (!ep->keep_ipa_awake)
 		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
 
+	ipa3_begin_pipe_teardown(ep);
 	ipa3_disable_data_path(clnt_hdl);
 
 	if (IPA_CLIENT_IS_PROD(ep->client)) {
@@ -2297,6 +2305,7 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 
 	ep = &ipa3_ctx->ep[clnt_hdl];
 
+	ipa3_begin_pipe_teardown(ep);
 	ipa3_disable_data_path(clnt_hdl);
 
 	/* channel stop might fail on timeout if IPA is busy */

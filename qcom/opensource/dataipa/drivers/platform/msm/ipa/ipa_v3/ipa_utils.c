@@ -12991,11 +12991,11 @@ static int _ipa_suspend_resume_pipe(enum ipa_client_type client, bool suspend)
 		}
 	} else {
 		res = gsi_start_channel(ep->gsi_chan_hdl);
+		ep->resume_pending = res != 0;
 		if (res) {
-			IPAERR("failed to start pipe %d (client %d, ch %lu) on resume: %d\n",
+			IPAERR_RL("failed to start pipe %d (client %d, ch %lu) on resume: %d\n",
 				ipa_ep_idx, client, ep->gsi_chan_hdl, res);
-			WARN_ON_ONCE(1);
-			return res;
+			return -EIO;
 		}
 	}
 
@@ -13027,6 +13027,26 @@ static int _ipa_suspend_resume_pipe(enum ipa_client_type client, bool suspend)
 	}
 
 	return 0;
+}
+
+/* The clock mutex serializes retries with the start of pipe teardown. */
+int ipa3_retry_apps_pipes(void)
+{
+	struct ipa3_ep_context *ep;
+	int pass, i, ret = 0;
+
+	/* Coalescing consumers must start before their default pipes. */
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < ipa3_ctx->ipa_num_pipes; i++) {
+			ep = &ipa3_ctx->ep[i];
+			if (!ep->resume_pending ||
+			    IPA_CLIENT_IS_APPS_COAL_CONS(ep->client) != (pass == 0))
+				continue;
+			if (_ipa_suspend_resume_pipe(ep->client, false))
+				ret = -EIO;
+		}
+	}
+	return ret;
 }
 
 void ipa3_force_close_coal(
@@ -13082,9 +13102,22 @@ void ipa3_force_close_coal(
 	}
 }
 
+/* Stop on the first suspend error, but try every pipe during recovery. */
+static bool ipa3_change_app_pipe(enum ipa_client_type client, bool suspend,
+				 int *restart_error)
+{
+	int ret = _ipa_suspend_resume_pipe(client, suspend);
+
+	if (suspend)
+		return ret != 0;
+	if (ret)
+		*restart_error = ret;
+	return false;
+}
+
 int ipa3_suspend_apps_pipes(bool suspend)
 {
-	int res, i;
+	int res, i, restart_error = 0;
 	struct ipa_ep_cfg_holb holb_cfg;
 	int odl_ep_idx;
 
@@ -13097,34 +13130,34 @@ int ipa3_suspend_apps_pipes(bool suspend)
 	 * then default one. Coalescing client number was greater then
 	 * default one so starting the last client.
 	 */
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_COAL_CONS, suspend);
-	if (res == -EAGAIN) {
-		if (suspend) start_coalescing();
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_COAL_CONS,
+				 suspend, &restart_error)) {
+		start_coalescing();
 		goto undo_coal_cons;
 	}
 
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_CONS, suspend);
-	if (res == -EAGAIN) {
-		if (suspend) start_coalescing();
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_CONS,
+				 suspend, &restart_error)) {
+		start_coalescing();
 		goto undo_wan_cons;
 	}
 
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_LAN_COAL_CONS, suspend);
-	if (res == -EAGAIN) {
-		if (suspend) start_coalescing();
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_COAL_CONS,
+				 suspend, &restart_error)) {
+		start_coalescing();
 		goto undo_lan_coal_cons;
 	}
 
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_LAN_CONS, suspend);
-	if (res == -EAGAIN) {
-		if (suspend) start_coalescing();
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_CONS,
+				 suspend, &restart_error)) {
+		start_coalescing();
 		goto undo_lan_cons;
 	}
 
 	if (suspend) start_coalescing();
 
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_ODL_DPL_CONS, suspend);
-	if (res == -EAGAIN) {
+	if (ipa3_change_app_pipe(IPA_CLIENT_ODL_DPL_CONS,
+				 suspend, &restart_error)) {
 		goto undo_odl_cons;
 	}
 
@@ -13146,15 +13179,13 @@ int ipa3_suspend_apps_pipes(bool suspend)
 
 	}
 
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_CONS,
-		suspend);
-	if (res == -EAGAIN) {
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_CONS,
+				 suspend, &restart_error)) {
 		goto undo_qmap_cons;
 	}
 
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS,
-		suspend);
-	if (res == -EAGAIN) {
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS,
+				 suspend, &restart_error)) {
 		goto undo_low_lat_data_cons;
 	}
 
@@ -13171,7 +13202,6 @@ int ipa3_suspend_apps_pipes(bool suspend)
 		if (tx.coal_slave_open_frame != 0) {
 			IPADBG("COAL frame is open 0x%x\n",
 				tx.coal_slave_open_frame);
-			res = -EAGAIN;
 			goto undo_low_lat_data_cons;
 		}
 
@@ -13198,53 +13228,49 @@ int ipa3_suspend_apps_pipes(bool suspend)
 		}
 	}
 do_prod:
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_LAN_PROD, suspend);
-	if (res == -EAGAIN)
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_PROD,
+				 suspend, &restart_error))
 		goto undo_lan_prod;
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD,
-		suspend);
-	if (res == -EAGAIN)
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD,
+				 suspend, &restart_error))
 		goto undo_qmap_prod;
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD,
-		suspend);
-	if (res == -EAGAIN)
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD,
+				 suspend, &restart_error))
 		goto undo_low_lat_data_prod;
-	res = _ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_PROD, suspend);
-	if (res == -EAGAIN)
+	if (ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_PROD,
+				 suspend, &restart_error))
 		goto undo_wan_prod;
-	return 0;
+	return restart_error;
 
 undo_wan_prod:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_PROD, !suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_PROD, false, &restart_error);
 undo_low_lat_data_prod:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD,
-		!suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD, false, &restart_error);
 undo_qmap_prod:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD,
-		!suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD, false, &restart_error);
 undo_lan_prod:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_LAN_PROD, !suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_PROD, false, &restart_error);
 undo_low_lat_data_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS,
-		!suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS, false, &restart_error);
 undo_qmap_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_CONS,
-		!suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_CONS, false, &restart_error);
 undo_odl_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_ODL_DPL_CONS, !suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_ODL_DPL_CONS, false, &restart_error);
 undo_lan_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_LAN_CONS, !suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_COAL_CONS, false, &restart_error);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_CONS, false, &restart_error);
+	goto undo_wan_cons;
 undo_lan_coal_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_LAN_COAL_CONS, !suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_LAN_COAL_CONS, false, &restart_error);
 undo_wan_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_COAL_CONS, !suspend);
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_CONS, !suspend);
-	return res;
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_COAL_CONS, false, &restart_error);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_CONS, false, &restart_error);
+	return restart_error ?: -EAGAIN;
 
 undo_coal_cons:
-	_ipa_suspend_resume_pipe(IPA_CLIENT_APPS_WAN_COAL_CONS, !suspend);
+	ipa3_change_app_pipe(IPA_CLIENT_APPS_WAN_COAL_CONS, false, &restart_error);
 
-	return res;
+	return restart_error ?: -EAGAIN;
 }
 
 int ipa3_allocate_dma_task_for_gsi(void)

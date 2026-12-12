@@ -172,6 +172,9 @@ static void ipa3_load_ipa_fw(struct work_struct *work);
 static DECLARE_WORK(ipa3_fw_loading_work, ipa3_load_ipa_fw);
 static DECLARE_DELAYED_WORK(ipa3_fw_load_failure_handle, ipa3_load_ipa_fw);
 
+static void ipa_retry_apps_pipes_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ipa_retry_pipes, ipa_retry_apps_pipes_work);
+
 static void ipa_dec_clients_disable_clks_on_wq(struct work_struct *work);
 static DECLARE_DELAYED_WORK(ipa_dec_clients_disable_clks_on_wq_work,
 	ipa_dec_clients_disable_clks_on_wq);
@@ -7210,6 +7213,14 @@ void _ipa_disable_clks_v3_0(void)
 	}
 }
 
+/* Transfer one clock vote to the retry worker before dropping the mutex. */
+static void ipa_schedule_pipe_retry(void)
+{
+	if (queue_delayed_work(ipa3_ctx->power_mgmt_wq, &ipa_retry_pipes,
+			       IPA_SUSPEND_BUSY_TIMEOUT))
+		atomic_inc(&ipa3_ctx->ipa3_active_clients.cnt);
+}
+
 /**
  * ipa3_disable_clks() - Turn off IPA clocks
  *
@@ -7247,7 +7258,8 @@ void ipa3_disable_clks(void)
 			IPAERR_RL("pending gsi irq type 0x%x during clk disable, deferring\n",
 				type);
 			atomic_set(&ipa3_ctx->ipa_clk_vote, 1);
-			ipa3_suspend_apps_pipes(false);
+			if (ipa3_suspend_apps_pipes(false))
+				ipa_schedule_pipe_retry();
 			if (queue_delayed_work(ipa3_ctx->power_mgmt_wq,
 					&ipa_dec_clients_disable_clks_on_wq_work,
 					IPA_SUSPEND_BUSY_TIMEOUT))
@@ -7439,7 +7451,8 @@ static void ipa3_inc_client_enable_clks_no_log(void)
 	}
 
 	ipa3_enable_clks();
-	ipa3_suspend_apps_pipes(false);
+	if (ipa3_suspend_apps_pipes(false))
+		ipa_schedule_pipe_retry();
 	atomic_inc(&ipa3_ctx->ipa3_active_clients.cnt);
 	IPADBG_LOW("active clients = %d\n",
 		atomic_read(&ipa3_ctx->ipa3_active_clients.cnt));
@@ -7544,7 +7557,10 @@ static void __ipa3_dec_client_disable_clks(void)
 	if (ret > 0)
 		goto unlock_mutex;
 	ret = ipa3_suspend_apps_pipes(true);
-	if (ret) {
+	if (ret == -EIO) {
+		/* Rollback failed. Restore service before trying to gate again. */
+		ipa_schedule_pipe_retry();
+	} else if (ret) {
 		/* HW is busy, retry after some time */
 		atomic_inc(&ipa3_ctx->ipa3_active_clients.cnt);
 		queue_delayed_work(ipa3_ctx->power_mgmt_wq,
@@ -7559,6 +7575,27 @@ unlock_mutex:
 bail:
 	IPADBG_LOW("active clients = %d\n",
 		atomic_read(&ipa3_ctx->ipa3_active_clients.cnt));
+}
+
+static void ipa_retry_apps_pipes_work(struct work_struct *work)
+{
+	struct ipa3_active_clients *clients = &ipa3_ctx->ipa3_active_clients;
+	int ret;
+
+	mutex_lock(&clients->mutex);
+	ret = ipa3_retry_apps_pipes();
+	/* Keep the same vote but let other power management work run. */
+	if (ret && ++clients->resume_retries < IPA_GSI_CHANNEL_STOP_MAX_RETRY &&
+	    queue_delayed_work(ipa3_ctx->power_mgmt_wq, &ipa_retry_pipes,
+			       IPA_SUSPEND_BUSY_TIMEOUT)) {
+		mutex_unlock(&clients->mutex);
+		return;
+	}
+	clients->resume_retries = 0;
+	mutex_unlock(&clients->mutex);
+	if (ret)
+		IPAERR_RL("Failed to resume app pipes after retries\n");
+	__ipa3_dec_client_disable_clks();
 }
 
 /**
