@@ -1032,6 +1032,18 @@ struct ipa3_status_stats {
 struct ipa3_ep_context {
 	int valid;
 	bool resume_pending;
+	bool tearing_down;
+	atomic_t teardown_busy;
+	enum {
+		IPA_TEARDOWN_BEGIN,
+		IPA_TEARDOWN_STOP,
+		IPA_TEARDOWN_WAN,
+		IPA_TEARDOWN_LAN,
+		IPA_TEARDOWN_RESET,
+		IPA_TEARDOWN_DEALLOC,
+		IPA_TEARDOWN_EVENT,
+		IPA_TEARDOWN_FREE_EVENT,
+	} teardown_step;
 	enum ipa_client_type client;
 	unsigned long gsi_chan_hdl;
 	unsigned long gsi_evt_ring_hdl;

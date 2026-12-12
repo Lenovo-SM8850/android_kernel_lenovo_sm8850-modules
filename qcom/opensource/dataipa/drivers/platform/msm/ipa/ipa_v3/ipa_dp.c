@@ -2025,35 +2025,84 @@ static void delete_avail_tx_wrapper_list(struct ipa3_ep_context *ep)
 static void ipa3_begin_pipe_teardown(struct ipa3_ep_context *ep)
 {
 	mutex_lock(&ipa3_ctx->ipa3_active_clients.mutex);
+	ep->tearing_down = true;
 	ep->resume_pending = false;
 	mutex_unlock(&ipa3_ctx->ipa3_active_clients.mutex);
 }
 
-/**
- * ipa_teardown_sys_pipe() - Teardown the GPI pipe and cleanup IPA EP
- * @clnt_hdl:	[in] the handle obtained from ipa_setup_sys_pipe
- *
- * Returns:	0 on success, negative on failure
+/* Retry only the unfinished operation. The endpoint owns each DMA ring
+ * until GSI confirms deallocation, including a late completion after timeout.
  */
-int ipa_teardown_sys_pipe(u32 clnt_hdl)
+static int ipa3_release_pipe_rings(struct ipa3_ep_context *ep, u32 clnt_hdl,
+				   bool release_event)
 {
-	struct ipa3_ep_context *ep;
-	int empty;
-	int result;
-	int i;
+	struct ipa_gsi_ep_mem_info *mem = &ep->gsi_mem_info;
+	int ret;
 
-	if (clnt_hdl >= ipa3_ctx->ipa_num_pipes ||
-	    ipa3_ctx->ep[clnt_hdl].valid == 0) {
-		IPAERR("bad parm.\n");
-		return -EINVAL;
+	if (ep->teardown_step == IPA_TEARDOWN_RESET) {
+		ret = ipa3_reset_gsi_channel(clnt_hdl);
+		if (ret)
+			return ret;
+		ep->teardown_step = IPA_TEARDOWN_DEALLOC;
+	}
+	if (ep->teardown_step == IPA_TEARDOWN_DEALLOC) {
+		ret = gsi_dealloc_channel(ep->gsi_chan_hdl);
+		if (ret)
+			return ret;
+		dma_free_coherent(ipa3_ctx->pdev, mem->chan_ring_len,
+				  mem->chan_ring_base_vaddr, mem->chan_ring_base_addr);
+		mem->chan_ring_base_vaddr = NULL;
+		ep->teardown_step = IPA_TEARDOWN_EVENT;
+	}
+	if (!release_event)
+		return 0;
+	if (ep->sys->use_comm_evt_ring) {
+		ipa3_ctx->gsi_evt_comm_ring_rem += mem->chan_ring_len;
+		return 0;
+	}
+	if (ep->gsi_evt_ring_hdl == ~0UL)
+		return 0;
+	if (ep->teardown_step == IPA_TEARDOWN_EVENT) {
+		ret = gsi_reset_evt_ring(ep->gsi_evt_ring_hdl);
+		if (ret)
+			return ret;
+		ep->teardown_step = IPA_TEARDOWN_FREE_EVENT;
+	}
+	ret = gsi_dealloc_evt_ring(ep->gsi_evt_ring_hdl);
+	if (ret)
+		return ret;
+	dma_free_coherent(ipa3_ctx->pdev, mem->evt_ring_len,
+			  mem->evt_ring_base_vaddr, mem->evt_ring_base_addr);
+	mem->evt_ring_base_vaddr = NULL;
+	if (mem->evt_ring_rp_vaddr) {
+		dma_free_coherent(ipa3_ctx->pdev, IPA_GSI_EVENT_RP_SIZE,
+				  mem->evt_ring_rp_vaddr, mem->evt_ring_rp_addr);
+		mem->evt_ring_rp_addr = 0;
+		mem->evt_ring_rp_vaddr = NULL;
+	}
+	return 0;
+}
+
+static int ipa3_teardown_sys_pipe_steps(struct ipa3_ep_context *ep, u32 clnt_hdl)
+{
+	int empty, result, i;
+
+	switch (ep->teardown_step) {
+	case IPA_TEARDOWN_STOP:
+		goto stop;
+	case IPA_TEARDOWN_WAN:
+		goto wan;
+	case IPA_TEARDOWN_LAN:
+		goto lan;
+	case IPA_TEARDOWN_RESET:
+	case IPA_TEARDOWN_DEALLOC:
+	case IPA_TEARDOWN_EVENT:
+	case IPA_TEARDOWN_FREE_EVENT:
+		goto release;
+	default:
+		break;
 	}
 
-	ep = &ipa3_ctx->ep[clnt_hdl];
-
-	if (!ep->keep_ipa_awake)
-		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
-
-	ipa3_begin_pipe_teardown(ep);
 	ipa3_disable_data_path(clnt_hdl);
 
 	if (IPA_CLIENT_IS_PROD(ep->client)) {
@@ -2076,6 +2125,8 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 		}
 	}
 
+	ep->teardown_step = IPA_TEARDOWN_STOP;
+stop:
 	if ( ep->client == IPA_CLIENT_APPS_WAN_COAL_CONS ) {
 		stop_coalescing();
 		ipa3_force_close_coal(false, true);
@@ -2104,8 +2155,6 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 		} else {
 			IPAERR("GSI stop chan err: %d.\n", result);
 			WARN_ON_ONCE(1);
-			if (!ep->keep_ipa_awake)
-				IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
 			return result;
 		}
 	}
@@ -2129,6 +2178,8 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	if(ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_CONS && ep->sys)
 		tasklet_kill(&ep->sys->tasklet);
 
+	ep->teardown_step = IPA_TEARDOWN_WAN;
+wan:
 	/*
 	 * Tear down the default pipe before we reset the channel
 	 */
@@ -2136,8 +2187,6 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 
 		if ( ! IPA_CLIENT_IS_MAPPED(IPA_CLIENT_APPS_WAN_CONS, i) ) {
 			IPAERR("Failed to get idx for IPA_CLIENT_APPS_WAN_CONS");
-			if (!ep->keep_ipa_awake)
-				IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
 			return i;
 		}
 
@@ -2148,10 +2197,6 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 			result = ipa3_teardown_pipe(i);
 			if (result) {
 				IPAERR("failed to teardown default coal pipe\n");
-				if (!ep->keep_ipa_awake) {
-					IPA_ACTIVE_CLIENTS_DEC_EP(
-						ipa3_get_client_mapping(clnt_hdl));
-				}
 				return result;
 			}
 		}
@@ -2162,6 +2207,8 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 		netif_napi_del(ep->sys->napi_obj);
 	}
 
+	ep->teardown_step = IPA_TEARDOWN_LAN;
+lan:
 	/*
 	 * Tear down the default pipe before we reset the channel
 	 */
@@ -2169,8 +2216,6 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 
 		if ( ! IPA_CLIENT_IS_MAPPED(IPA_CLIENT_APPS_LAN_CONS, i) ) {
 			IPAERR("Failed to get idx for IPA_CLIENT_APPS_LAN_CONS,");
-			if (!ep->keep_ipa_awake)
-				IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
 			return i;
 		}
 
@@ -2181,68 +2226,16 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 			result = ipa3_teardown_pipe(i);
 			if (result) {
 				IPAERR("failed to teardown default coal pipe\n");
-				if (!ep->keep_ipa_awake) {
-					IPA_ACTIVE_CLIENTS_DEC_EP(
-						ipa3_get_client_mapping(clnt_hdl));
-				}
 				return result;
 			}
 		}
 	}
 
-	result = ipa3_reset_gsi_channel(clnt_hdl);
-	if (result != GSI_STATUS_SUCCESS) {
-		IPAERR("Failed to reset chan: %d.\n", result);
-		WARN_ON_ONCE(1);
-		if (!ep->keep_ipa_awake)
-			IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
+	ep->teardown_step = IPA_TEARDOWN_RESET;
+release:
+	result = ipa3_release_pipe_rings(ep, clnt_hdl, true);
+	if (result)
 		return result;
-	}
-	dma_free_coherent(ipa3_ctx->pdev,
-		ep->gsi_mem_info.chan_ring_len,
-		ep->gsi_mem_info.chan_ring_base_vaddr,
-		ep->gsi_mem_info.chan_ring_base_addr);
-	result = gsi_dealloc_channel(ep->gsi_chan_hdl);
-	if (result != GSI_STATUS_SUCCESS) {
-		IPAERR("Failed to dealloc chan: %d.\n", result);
-		WARN_ON_ONCE(1);
-		if (!ep->keep_ipa_awake)
-			IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
-		return result;
-	}
-
-	/* free event ring only when it is present */
-	if (ep->sys->use_comm_evt_ring) {
-		ipa3_ctx->gsi_evt_comm_ring_rem +=
-			ep->gsi_mem_info.chan_ring_len;
-	} else if (ep->gsi_evt_ring_hdl != ~0) {
-		result = gsi_reset_evt_ring(ep->gsi_evt_ring_hdl);
-		if (WARN(result != GSI_STATUS_SUCCESS, "reset evt %d", result)) {
-			if (!ep->keep_ipa_awake)
-				IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
-			return result;
-		}
-
-		dma_free_coherent(ipa3_ctx->pdev,
-			ep->gsi_mem_info.evt_ring_len,
-			ep->gsi_mem_info.evt_ring_base_vaddr,
-			ep->gsi_mem_info.evt_ring_base_addr);
-
-		if (ep->gsi_mem_info.evt_ring_rp_vaddr) {
-			dma_free_coherent(ipa3_ctx->pdev,
-				IPA_GSI_EVENT_RP_SIZE,
-				ep->gsi_mem_info.evt_ring_rp_vaddr,
-				ep->gsi_mem_info.evt_ring_rp_addr);
-				ep->gsi_mem_info.evt_ring_rp_addr = 0;
-				ep->gsi_mem_info.evt_ring_rp_vaddr = 0;
-		}
-
-		result = gsi_dealloc_evt_ring(ep->gsi_evt_ring_hdl);
-		if (WARN(result != GSI_STATUS_SUCCESS, "deall evt %d", result)) {
-			ipa_assert();
-			return result;
-		}
-	}
 	if (ep->sys->repl_wq)
 		flush_workqueue(ep->sys->repl_wq);
 
@@ -2275,12 +2268,44 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
 	if (!atomic_read(&ipa3_ctx->wc_memb.active_clnt_cnt))
 		ipa3_cleanup_wlan_rx_common_cache();
 
+	return 0;
+}
+
+/**
+ * ipa_teardown_sys_pipe() - Teardown the GPI pipe and cleanup IPA EP
+ * @clnt_hdl:	[in] the handle obtained from ipa_setup_sys_pipe
+ *
+ * Returns:	0 on success, negative on failure
+ */
+int ipa_teardown_sys_pipe(u32 clnt_hdl)
+{
+	struct ipa3_ep_context *ep;
+	int result;
+
+	if (clnt_hdl >= ipa3_ctx->ipa_num_pipes ||
+	    ipa3_ctx->ep[clnt_hdl].valid == 0) {
+		IPAERR("bad parm.\n");
+		return -EINVAL;
+	}
+
+	ep = &ipa3_ctx->ep[clnt_hdl];
+
+	if (atomic_cmpxchg(&ep->teardown_busy, 0, 1))
+		return -EBUSY;
+	/* Retain one vote until teardown succeeds, even across retries. */
+	if (!ep->keep_ipa_awake && !ep->tearing_down)
+		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
+
+	ipa3_begin_pipe_teardown(ep);
+	result = ipa3_teardown_sys_pipe_steps(ep, clnt_hdl);
+	if (result) {
+		IPAERR("pipe %u teardown step %d failed: %d\n",
+		       clnt_hdl, ep->teardown_step, result);
+		atomic_set(&ep->teardown_busy, 0);
+		return result;
+	}
 	ep->valid = 0;
-
 	IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
-
-	IPADBG("client (ep: %d) disconnected\n", clnt_hdl);
-
 	return 0;
 }
 EXPORT_SYMBOL(ipa_teardown_sys_pipe);
@@ -2305,7 +2330,11 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 
 	ep = &ipa3_ctx->ep[clnt_hdl];
 
+	if (atomic_cmpxchg(&ep->teardown_busy, 0, 1))
+		return -EBUSY;
 	ipa3_begin_pipe_teardown(ep);
+	if (ep->teardown_step >= IPA_TEARDOWN_RESET)
+		goto release;
 	ipa3_disable_data_path(clnt_hdl);
 
 	/* channel stop might fail on timeout if IPA is busy */
@@ -2327,7 +2356,7 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 		} else {
 			IPAERR("GSI stop chan err: %d.\n", result);
 			WARN_ON_ONCE(1);
-			return result;
+			goto failed;
 		}
 	}
 
@@ -2338,22 +2367,11 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 		usleep_range(95, 105);
 	} while (atomic_read(&ep->sys->curr_polling_state));
 
-	result = ipa3_reset_gsi_channel(clnt_hdl);
-	if (result != GSI_STATUS_SUCCESS) {
-		IPAERR("Failed to reset chan: %d.\n", result);
-		WARN_ON_ONCE(1);
-		return result;
-	}
-	dma_free_coherent(ipa3_ctx->pdev,
-		ep->gsi_mem_info.chan_ring_len,
-		ep->gsi_mem_info.chan_ring_base_vaddr,
-		ep->gsi_mem_info.chan_ring_base_addr);
-	result = gsi_dealloc_channel(ep->gsi_chan_hdl);
-	if (result != GSI_STATUS_SUCCESS) {
-		IPAERR("Failed to dealloc chan: %d.\n", result);
-		WARN_ON_ONCE(1);
-		return result;
-	}
+	ep->teardown_step = IPA_TEARDOWN_RESET;
+release:
+	result = ipa3_release_pipe_rings(ep, clnt_hdl, false);
+	if (result)
+		goto failed;
 
 	if (IPA_CLIENT_IS_CONS(ep->client))
 		cancel_delayed_work_sync(&ep->sys->replenish_rx_work);
@@ -2370,6 +2388,9 @@ static int ipa3_teardown_pipe(u32 clnt_hdl)
 	IPADBG("client (ep: %d) disconnected\n", clnt_hdl);
 
 	return 0;
+failed:
+	atomic_set(&ep->teardown_busy, 0);
+	return result;
 }
 
 /**

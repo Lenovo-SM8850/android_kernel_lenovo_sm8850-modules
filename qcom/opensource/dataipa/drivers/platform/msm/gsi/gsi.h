@@ -1453,6 +1453,7 @@ struct gsi_chan_ctx {
 	struct gsi_chan_stats stats;
 	bool enable_dp_stats;
 	bool print_dp_stats;
+	bool dealloc_pending;
 };
 
 struct gsi_evt_stats {
@@ -1471,6 +1472,7 @@ struct gsi_evt_ctx {
 	atomic_t chan_ref_cnt;
 	union __packed gsi_evt_scratch scratch;
 	struct gsi_evt_stats stats;
+	bool dealloc_pending;
 };
 
 struct gsi_ee_scratch {

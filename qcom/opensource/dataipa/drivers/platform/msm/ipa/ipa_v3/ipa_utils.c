@@ -12955,7 +12955,7 @@ static int _ipa_suspend_resume_pipe(enum ipa_client_type client, bool suspend)
 	}
 
 	ep = &ipa3_ctx->ep[ipa_ep_idx];
-	if (!ep->valid)
+	if (!ep->valid || ep->tearing_down)
 		return 0;
 
 	IPADBG("%s pipe %d\n", suspend ? "suspend" : "unsuspend", ipa_ep_idx);

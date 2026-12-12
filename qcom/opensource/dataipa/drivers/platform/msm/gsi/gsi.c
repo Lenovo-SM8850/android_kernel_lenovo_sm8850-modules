@@ -2439,10 +2439,26 @@ int gsi_dealloc_evt_ring(unsigned long evt_ring_hdl)
 		return -GSI_STATUS_UNSUPPORTED_OP;
 	}
 
-	if (ctx->state != GSI_EVT_RING_STATE_ALLOCATED) {
-		GSIERR("bad state %d\n", ctx->state);
-		return -GSI_STATUS_UNSUPPORTED_OP;
+	mutex_lock(&gsi_ctx->mlock);
+	if (!ctx->dealloc_pending) {
+		if (ctx->state != GSI_EVT_RING_STATE_ALLOCATED) {
+			mutex_unlock(&gsi_ctx->mlock);
+			return -GSI_STATUS_UNSUPPORTED_OP;
+		}
+		ctx->dealloc_pending = true;
+		reinit_completion(&ctx->compl);
+		ev_ch_cmd.chid = evt_ring_hdl;
+		ev_ch_cmd.opcode = op;
+		gsihal_write_reg_n_fields(GSI_EE_n_EV_CH_CMD,
+			gsi_ctx->per.ee, &ev_ch_cmd);
 	}
+	res = wait_for_completion_timeout(&ctx->compl, GSI_CMD_TIMEOUT);
+	if (!res || ctx->state != GSI_EVT_RING_STATE_NOT_ALLOCATED) {
+		GSIERR("evt_id=%lu dealloc pending, state=%u\n", evt_ring_hdl, ctx->state);
+		mutex_unlock(&gsi_ctx->mlock);
+		return res ? -GSI_STATUS_AGAIN : -GSI_STATUS_TIMED_OUT;
+	}
+	ctx->dealloc_pending = false;
 
 	/* Unpair the MSI */
 	if (ctx->props.intf == GSI_EVT_CHTYPE_GPI_EV &&
@@ -2451,46 +2467,17 @@ int gsi_dealloc_evt_ring(unsigned long evt_ring_hdl)
 
 		for (msi = 0; msi < gsi_ctx->msi.num; msi++) {
 			if (gsi_ctx->msi.msg[msi].data == ctx->props.intvec) {
-				mutex_lock(&gsi_ctx->mlock);
 				clear_bit(msi, gsi_ctx->msi.used);
 				gsi_ctx->msi.evt[msi] = 0;
 				clear_bit(evt_ring_hdl, &gsi_ctx->msi.mask);
-				mutex_unlock(&gsi_ctx->mlock);
 			}
 		}
 	}
 
-	mutex_lock(&gsi_ctx->mlock);
-	reinit_completion(&ctx->compl);
-	ev_ch_cmd.chid = evt_ring_hdl;
-	ev_ch_cmd.opcode = op;
-	gsihal_write_reg_n_fields(GSI_EE_n_EV_CH_CMD,
-		gsi_ctx->per.ee, &ev_ch_cmd);
-	res = wait_for_completion_timeout(&ctx->compl, GSI_CMD_TIMEOUT);
-	if (res == 0) {
-		GSIERR("evt_id=%lu timed out\n", evt_ring_hdl);
-		mutex_unlock(&gsi_ctx->mlock);
-		return -GSI_STATUS_TIMED_OUT;
-	}
-
-	if (ctx->state != GSI_EVT_RING_STATE_NOT_ALLOCATED) {
-		GSIERR("evt_id=%lu unexpected state=%u\n", evt_ring_hdl,
-				ctx->state);
-		/*
-		 * IPA Hardware returned GSI RING not allocated, which is
-		 * unexpected hardware state.
-		 */
-		GSI_ASSERT();
-	}
-	mutex_unlock(&gsi_ctx->mlock);
-
-	if (!ctx->props.evchid_valid) {
-		mutex_lock(&gsi_ctx->mlock);
+	if (!ctx->props.evchid_valid)
 		clear_bit(evt_ring_hdl, &gsi_ctx->evt_bmap);
-		mutex_unlock(&gsi_ctx->mlock);
-	}
 	atomic_dec(&gsi_ctx->num_evt_ring);
-
+	mutex_unlock(&gsi_ctx->mlock);
 	return GSI_STATUS_SUCCESS;
 }
 EXPORT_SYMBOL(gsi_dealloc_evt_ring);
@@ -4014,45 +4001,35 @@ int gsi_dealloc_channel(unsigned long chan_hdl)
 
 	ctx = &gsi_ctx->chan[chan_hdl];
 
-	if (ctx->state != GSI_CHAN_STATE_ALLOCATED) {
+	mutex_lock(&gsi_ctx->mlock);
+	if (!ctx->dealloc_pending && ctx->state != GSI_CHAN_STATE_ALLOCATED) {
 		GSIERR("bad state %d\n", ctx->state);
+		mutex_unlock(&gsi_ctx->mlock);
 		return -GSI_STATUS_UNSUPPORTED_OP;
 	}
-
-	/*In GSI_VER_2_2 version deallocation channel not supported*/
 	if (gsi_ctx->per.ver != GSI_VER_2_2) {
-		mutex_lock(&gsi_ctx->mlock);
-		reinit_completion(&ctx->compl);
-
-		gsi_ctx->ch_dbg[chan_hdl].ch_de_alloc++;
-		ch_cmd.chid = chan_hdl;
-		ch_cmd.opcode = op;
-		gsihal_write_reg_n_fields(GSI_EE_n_GSI_CH_CMD,
-			gsi_ctx->per.ee, &ch_cmd);
+		if (!ctx->dealloc_pending) {
+			ctx->dealloc_pending = true;
+			reinit_completion(&ctx->compl);
+			gsi_ctx->ch_dbg[chan_hdl].ch_de_alloc++;
+			ch_cmd.chid = chan_hdl;
+			ch_cmd.opcode = op;
+			gsihal_write_reg_n_fields(GSI_EE_n_GSI_CH_CMD,
+				gsi_ctx->per.ee, &ch_cmd);
+		}
+		/* A retry must consume the original IRQ before the slot is reused. */
 		res = wait_for_completion_timeout(&ctx->compl, GSI_CMD_TIMEOUT);
-		if (res == 0) {
-			GSIERR("chan_hdl=%lu timed out\n", chan_hdl);
+		if (!res || ctx->state != GSI_CHAN_STATE_NOT_ALLOCATED) {
+			GSIERR("chan_hdl=%lu dealloc pending, state=%u\n",
+				chan_hdl, ctx->state);
 			mutex_unlock(&gsi_ctx->mlock);
-			return -GSI_STATUS_TIMED_OUT;
+			return res ? -GSI_STATUS_AGAIN : -GSI_STATUS_TIMED_OUT;
 		}
-		if (ctx->state != GSI_CHAN_STATE_NOT_ALLOCATED) {
-			GSIERR("chan_hdl=%lu unexpected state=%u\n", chan_hdl,
-					ctx->state);
-			/* Hardware returned incorrect value */
-			GSI_ASSERT();
-		}
-
-		mutex_unlock(&gsi_ctx->mlock);
 	} else {
-		mutex_lock(&gsi_ctx->mlock);
-		GSIDBG("In GSI_VER_2_2 channel deallocation not supported\n");
 		ctx->state = GSI_CHAN_STATE_NOT_ALLOCATED;
-		GSIDBG("chan_hdl=%lu Channel state = %u\n", chan_hdl,
-								ctx->state);
-		mutex_unlock(&gsi_ctx->mlock);
 	}
+	ctx->dealloc_pending = false;
 	devm_kfree(gsi_ctx->dev, ctx->user_data);
-	ctx->allocated = false;
 	if (ctx->evtr && (ctx->props.prot != GSI_CHAN_PROT_GCI)) {
 		atomic_dec(&ctx->evtr->chan_ref_cnt);
 		ctx->evtr->num_of_chan_allocated--;
@@ -4063,6 +4040,8 @@ int gsi_dealloc_channel(unsigned long chan_hdl)
 		gsi_ctx->coal_info.ch_id = GSI_CHAN_MAX;
 		gsi_ctx->coal_info.evchid = GSI_EVT_RING_MAX;
 	}
+	ctx->allocated = false;
+	mutex_unlock(&gsi_ctx->mlock);
 	return GSI_STATUS_SUCCESS;
 }
 EXPORT_SYMBOL(gsi_dealloc_channel);
