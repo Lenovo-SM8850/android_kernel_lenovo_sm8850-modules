@@ -17,6 +17,7 @@
  */
 
 
+#include <linux/limits.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 
@@ -1155,6 +1156,46 @@ static const struct file_operations nvt_edge_grid_zone_fops = {
 };
 #endif
 
+static int nvt_parse_mode_value(const char __user *buffer, size_t count,
+				unsigned int base, uint8_t *value)
+{
+	char input[11];
+
+	/* Reject incomplete writes instead of parsing a truncated prefix. */
+	if (!count || count >= sizeof(input))
+		return -EINVAL;
+	if (copy_from_user(input, buffer, count))
+		return -EFAULT;
+	if (memchr(input, '\0', count))
+		return -EINVAL;
+	input[count] = '\0';
+	return kstrtou8(input, base, value);
+}
+
+static ssize_t nvt_store_mode(const char __user *buffer, size_t count,
+			      u8 *saved, u8 max_value, int (*apply_locked)(u8))
+{
+	u8 value;
+	int ret;
+
+	ret = nvt_parse_mode_value(buffer, count, 16, &value);
+	if (ret)
+		return ret;
+	if (value > max_value)
+		return -EINVAL;
+	if (mutex_lock_interruptible(&ts->lock))
+		return -ERESTARTSYS;
+	/* Queue early requests for the first firmware download. */
+	if (ts->fw_loaded)
+		ret = apply_locked(value);
+	if (!ret)
+		WRITE_ONCE(*saved, value);
+	mutex_unlock(&ts->lock);
+	if (ret)
+		return ret;
+	return count;
+}
+
 /*
  *	/proc/game_mode cmd_param
  *      [0], 0 : normal mode
@@ -1162,37 +1203,26 @@ static const struct file_operations nvt_edge_grid_zone_fops = {
  *			 2 : game mode(remove palm reject)
  *
  */
-int32_t nvt_game_mode_set(uint8_t status)
+static int nvt_game_mode_locked(u8 value)
 {
-	static const uint8_t modes[] = {0, 2, 6, 6, 6, 4, 5};
-	uint8_t command[] = {GAME_MODE_PALM_CMD, status};
+	static const u8 modes[] = { 0, 2, 6, 6, 6, 4, 5 };
+	u8 command[] = { GAME_MODE_PALM_CMD, 0 };
 
-	if (status < ARRAY_SIZE(modes))
-		command[1] = modes[status];
-	nvt_cmd_store(command, sizeof(command));
-	return 0;
-}
-static ssize_t nvt_game_mode_store(struct file *file, const char *buffer, size_t count, loff_t *pos) {
-	char dbg[10] = { 0 };
-	uint8_t state;
-	uint8_t ret;
-
-	ret = copy_from_user(dbg, (uint8_t *) buffer, sizeof(uint8_t));
-	if (ret)
+	if (value >= ARRAY_SIZE(modes))
 		return -EINVAL;
-
-	ret = kstrtou8(dbg, 16, &state);
-	if (ret < 0)
-		return ret;
-
-	NVT_LOG("moto_apk_state %d!\n", state);
-	ts->game_mode_state = state;
-	nvt_game_mode_set(ts->game_mode_state);
-
-	return count;
+	command[1] = modes[value];
+	return nvt_cmd_store_locked(command, sizeof(command));
 }
+
+static ssize_t nvt_game_mode_store(struct file *file, const char __user *buffer,
+		size_t count, loff_t *pos)
+{
+	return nvt_store_mode(buffer, count, &ts->game_mode_state, 6,
+			      nvt_game_mode_locked);
+}
+
 static int nvt_game_mode_show(struct seq_file *sfile, void *v) {
-	seq_printf(sfile, "%d\n", ts->game_mode_state);
+	seq_printf(sfile, "%d\n", READ_ONCE(ts->game_mode_state));
 	return 0;
 }
 static int32_t nvt_game_mode_open(struct inode *inode, struct file *file) {
@@ -1228,36 +1258,22 @@ static const struct file_operations nvt_game_mode_fops = {
  *		3 : stop BLE pairing mode
  *
  */
-int32_t nvt_support_pen_set(uint8_t status)
+static int nvt_support_pen_locked(u8 value)
 {
-	uint8_t command[] = {SUPPORT_PEN_CMD, 0};
+	u8 command[] = { SUPPORT_PEN_CMD, value };
 
-	if (status <= 3)
-		command[1] = status;
-	nvt_cmd_store(command, sizeof(command));
-	return 0;
+	return nvt_cmd_store_locked(command, sizeof(command));
 }
-static ssize_t nvt_support_pen_store(struct file *file, const char *buffer, size_t count, loff_t *pos) {
-	char dbg[10] = { 0 };
-	uint8_t state;
-	uint8_t ret;
 
-	ret = copy_from_user(dbg, (uint8_t *) buffer, sizeof(uint8_t));
-	if (ret)
-		return -EINVAL;
-
-	ret = kstrtou8(dbg, 16, &state);
-	if (ret < 0)
-		return ret;
-
-	NVT_LOG("%d\n", state);
-	ts->pen_state = state;
-	nvt_support_pen_set(ts->pen_state);
-
-	return count;
+static ssize_t nvt_support_pen_store(struct file *file, const char __user *buffer,
+		size_t count, loff_t *pos)
+{
+	return nvt_store_mode(buffer, count, &ts->pen_state, 3,
+			      nvt_support_pen_locked);
 }
+
 static int nvt_support_pen_show(struct seq_file *sfile, void *v) {
-	seq_printf(sfile, "%d\n", ts->pen_state);
+	seq_printf(sfile, "%d\n", READ_ONCE(ts->pen_state));
 	return 0;
 }
 static int32_t nvt_support_pen_open(struct inode *inode, struct file *file) {
@@ -1326,37 +1342,22 @@ static const struct file_operations nvt_get_fw_pen_state_fops = {
  *             1 : pen uplink = 483us
  *
  */
-int32_t nvt_haptics_set(uint8_t status)
+static int nvt_haptics_locked(u8 value)
 {
-	uint8_t command[] = {HAPTICS_CMD, 0};
+	u8 command[] = { HAPTICS_CMD, value };
 
-	if (status <= 1)
-		command[1] = status;
-	nvt_cmd_store(command, sizeof(command));
-	return 0;
+	return nvt_cmd_store_locked(command, sizeof(command));
 }
-static ssize_t nvt_haptics_store(struct file *file, const char *buffer, size_t count, loff_t *pos) {
-	char dbg[10] = { 0 };
-	uint8_t state;
-	uint8_t ret;
 
-	ret = copy_from_user(dbg, (uint8_t *) buffer, sizeof(uint8_t));
-	if (ret)
-		return -EINVAL;
-
-	ret = kstrtou8(dbg, 16, &state);
-	if (ret < 0)
-		return ret;
-
-	NVT_LOG("%d\n", state);
-	ts->haptics_state = state;
-
-	nvt_haptics_set(ts->haptics_state);
-
-	return count;
+static ssize_t nvt_haptics_store(struct file *file, const char __user *buffer,
+		size_t count, loff_t *pos)
+{
+	return nvt_store_mode(buffer, count, &ts->haptics_state, 1,
+			      nvt_haptics_locked);
 }
+
 static int nvt_haptics_show(struct seq_file *sfile, void *v) {
-	seq_printf(sfile, "Haptics Mode state %d!\n", ts->haptics_state);
+	seq_printf(sfile, "Haptics Mode state %d!\n", READ_ONCE(ts->haptics_state));
 	return 0;
 }
 static int32_t nvt_haptics_open(struct inode *inode, struct file *file) {
@@ -1583,46 +1584,23 @@ static const struct proc_ops nvt_pen_wakeup_fops = {
 	.proc_release = single_release,
 };
 static struct proc_dir_entry *NVT_proc_pen_type;
-int32_t nvt_pen_type_set(uint8_t status)
+static int nvt_pen_type_locked(u8 value)
 {
-	uint8_t command[] = {0x7b, 0x04, 0x00};
-	command[2] = status;
-	return nvt_cmd_store(command, sizeof(command));
+	u8 command[] = { 0x7b, 0x04, value };
 
-}
-/* Firmware downloads reset controller settings, but not the saved host values. */
-void nvt_restore_pen_settings_locked(void)
-{
-	uint8_t type[] = {0x7b, 0x04, ts->pen_type};
-	uint8_t support[] = {SUPPORT_PEN_CMD,
-			ts->pen_state <= 3 ? ts->pen_state & 1 : 0};
-
-	/* Stock resumes pairing states 2/3 as the stable pen states 0/1. */
-	if (nvt_cmd_store_locked(support, sizeof(support)))
-		NVT_ERR("Failed to restore pen support\n");
-	if (nvt_cmd_store_locked(type, sizeof(type)))
-		NVT_ERR("Failed to restore pen type\n");
+	return nvt_cmd_store_locked(command, sizeof(command));
 }
 
 static ssize_t nvt_pen_type_store(struct file *file, const char __user *buffer,
 		size_t count, loff_t *pos)
 {
-	char dbg[10] = {0};
-	uint8_t state = 0;
-
-	if (copy_from_user(dbg, buffer, 1))
-		return -EINVAL;
-	if (kstrtou8(dbg, 16, &state))
-		state = 0;
-	NVT_LOG("Pen type state  %d!\n", state);
-
-	ts->pen_type = state;
-	nvt_pen_type_set(state);
-	return count;
+	return nvt_store_mode(buffer, count, &ts->pen_type, U8_MAX,
+			      nvt_pen_type_locked);
 }
+
 static int nvt_pen_type_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "Pen type state %d!\n", ts->pen_type);
+	seq_printf(m, "Pen type state %d!\n", READ_ONCE(ts->pen_type));
 	return 0;
 }
 static int nvt_pen_type_open(struct inode *inode, struct file *file)
@@ -1637,33 +1615,23 @@ static const struct proc_ops nvt_pen_type_fops = {
 	.proc_release = single_release,
 };
 static struct proc_dir_entry *NVT_proc_high_report_rate;
-int32_t nvt_high_report_rate_set(uint8_t status)
+static int nvt_high_report_rate_locked(u8 value)
 {
-	uint8_t command[] = {0x76, 0x00};
-	command[1] = status;
-	return nvt_cmd_store(command, sizeof(command));
+	u8 command[] = { 0x76, value };
 
+	return nvt_cmd_store_locked(command, sizeof(command));
 }
+
 static ssize_t nvt_high_report_rate_store(struct file *file, const char __user *buffer,
 		size_t count, loff_t *pos)
 {
-	char dbg[10] = {0};
-	uint8_t state = 0;
-
-	if (copy_from_user(dbg, buffer, 1))
-		return -EINVAL;
-	if (kstrtou8(dbg, 16, &state))
-		state = 0;
-	NVT_LOG("high report rate state  %d!\n", state);
-	if (state == ts->high_report_rate)
-		return count;
-	ts->high_report_rate = state;
-	nvt_high_report_rate_set(state);
-	return count;
+	return nvt_store_mode(buffer, count, &ts->high_report_rate, 1,
+			      nvt_high_report_rate_locked);
 }
+
 static int nvt_high_report_rate_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "High Report Rate state %d!\n", ts->high_report_rate);
+	seq_printf(m, "High Report Rate state %d!\n", READ_ONCE(ts->high_report_rate));
 	return 0;
 }
 static int nvt_high_report_rate_open(struct inode *inode, struct file *file)
@@ -1691,31 +1659,37 @@ static int nvt_game_edge_locked(uint8_t value)
 	return nvt_cmd_store_locked(command, sizeof(command));
 }
 
-void nvt_restore_game_settings_locked(void)
+void nvt_restore_modes_locked(void)
 {
 	lockdep_assert_held(&ts->lock);
 	if (!ts->fw_loaded)
 		return;
+#if NVT_PALM_MODE
+	if (nvt_game_mode_locked(ts->game_mode_state))
+		NVT_ERR("Failed to restore palm mode\n");
+#endif
+#if NVT_SUPPORT_PEN
+#ifdef BUILD_NOVATEK_TOUCH
+	/* Pairing states 2/3 resume as stable pen states 0/1. */
+	if (nvt_support_pen_locked(ts->pen_state & 1))
+#else
+	if (nvt_support_pen_locked(ts->pen_state))
+#endif
+		NVT_ERR("Failed to restore pen support\n");
+#endif
+#ifdef BUILD_NOVATEK_TOUCH
+	/* The default uplink needs no command on panels without haptics. */
+	if (ts->haptics_state && nvt_haptics_locked(ts->haptics_state))
+		NVT_ERR("Failed to restore haptics\n");
+	if (nvt_pen_type_locked(ts->pen_type))
+		NVT_ERR("Failed to restore pen type\n");
+	if (nvt_high_report_rate_locked(ts->high_report_rate))
+		NVT_ERR("Failed to restore report rate\n");
 	if (ts->report_threshold_valid && nvt_report_threshold_locked(ts->report_threshold))
 		NVT_ERR("Failed to restore report threshold\n");
 	if (ts->game_edge_valid && nvt_game_edge_locked(ts->game_edge))
 		NVT_ERR("Failed to restore game edge\n");
-}
-
-static int nvt_parse_game_value(const char __user *buffer, size_t count,
-				unsigned int base, uint8_t *value)
-{
-	char input[11];
-
-	/* Reject incomplete writes instead of parsing a truncated prefix. */
-	if (!count || count >= sizeof(input))
-		return -EINVAL;
-	if (copy_from_user(input, buffer, count))
-		return -EFAULT;
-	if (memchr(input, '\0', count))
-		return -EINVAL;
-	input[count] = '\0';
-	return kstrtou8(input, base, value);
+#endif
 }
 
 static struct proc_dir_entry *NVT_proc_report_threshold;
@@ -1725,7 +1699,7 @@ static ssize_t nvt_report_threshold_store(struct file *file, const char __user *
 	uint8_t state;
 	int ret;
 
-	ret = nvt_parse_game_value(buffer, count, 10, &state);
+	ret = nvt_parse_mode_value(buffer, count, 10, &state);
 	if (ret)
 		return ret;
 	if (mutex_lock_interruptible(&ts->lock))
@@ -1764,7 +1738,7 @@ static ssize_t nvt_game_edge_store(struct file *file, const char __user *buffer,
 	uint8_t state;
 	int ret;
 
-	ret = nvt_parse_game_value(buffer, count, 16, &state);
+	ret = nvt_parse_mode_value(buffer, count, 16, &state);
 	if (ret)
 		return ret;
 	if (mutex_lock_interruptible(&ts->lock))

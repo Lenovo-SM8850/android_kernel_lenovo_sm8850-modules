@@ -411,11 +411,8 @@ int32_t nvt_write_addr(uint32_t addr, uint8_t data);
 extern void nvt_esd_check_enable(uint8_t enable);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
-int32_t nvt_pen_type_set(uint8_t status);
 int32_t nvt_pen_wakeup_set(uint8_t status);
-void nvt_restore_pen_settings_locked(void);
-int32_t nvt_high_report_rate_set(uint8_t status);
-void nvt_restore_game_settings_locked(void);
+void nvt_restore_modes_locked(void);
 int32_t nvt_ts_platform_driver_init(void);
 
 #if NVT_TOUCH_EXT_PROC
@@ -434,15 +431,6 @@ int32_t nvt_edge_reject_set(int32_t status);
 #if NVT_EDGE_GRID_ZONE
 int32_t nvt_edge_grid_zone_set(uint8_t deg, uint8_t dir, uint16_t y1,
 			       uint16_t y2);
-#endif
-#if NVT_PALM_MODE
-int32_t nvt_game_mode_set(uint8_t status);
-#endif
-#if NVT_SUPPORT_PEN
-int32_t nvt_support_pen_set(uint8_t status);
-#endif
-#ifdef BUILD_NOVATEK_TOUCH
-int32_t nvt_haptics_set(uint8_t status);
 #endif
 #endif
 #if NVT_SET_CHARGER

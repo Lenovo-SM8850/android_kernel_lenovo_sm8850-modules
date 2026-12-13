@@ -2012,16 +2012,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 #endif
 			} else if (pen_format_id == 0xF0) {
 #if REPORT_PEN_MAC_ADDR
-				pen_mac_addr[0] = point_data[67];
-				pen_mac_addr[1] = point_data[68];
-				pen_mac_addr[2] = point_data[69];
-				pen_mac_addr[3] = point_data[70];
-				pen_mac_addr[4] = point_data[71];
-				pen_mac_addr[5] = point_data[72];
-				//report MAC addr
-				if(memcmp(pen_mac_addr,pen_mac_addr_pre,sizeof(pen_mac_addr_pre))){
+				memcpy(pen_mac_addr, &point_data[67], sizeof(pen_mac_addr));
+				if (memcmp(pen_mac_addr, pen_mac_addr_pre, sizeof(pen_mac_addr))) {
 					kobject_uevent(&nvt_ts_pdev->dev.kobj, KOBJ_CHANGE);
-					memcpy(pen_mac_addr_pre,pen_mac_addr,6);
+					memcpy(pen_mac_addr_pre, pen_mac_addr, sizeof(pen_mac_addr));
 				}
 #endif
 				goto XFER_ERROR;
@@ -2104,24 +2098,9 @@ XFER_ERROR:
 				       ts->edge_grid_zone_info.y1,
 				       ts->edge_grid_zone_info.y2);
 #endif
-#if NVT_PALM_MODE
-		nvt_game_mode_set(ts->game_mode_state);
-#endif
-#if NVT_SUPPORT_PEN
-#ifdef BUILD_NOVATEK_TOUCH
-		nvt_support_pen_set(ts->pen_state <= 3 ? ts->pen_state & 1 : 0);
-#else
-		nvt_support_pen_set(ts->pen_state);
-#endif
-#endif
-#ifdef BUILD_NOVATEK_TOUCH
-		nvt_haptics_set(ts->haptics_state);
-		nvt_pen_type_set(ts->pen_type);
-		nvt_high_report_rate_set(ts->high_report_rate);
 		mutex_lock(&ts->lock);
-		nvt_restore_game_settings_locked();
+		nvt_restore_modes_locked();
 		mutex_unlock(&ts->lock);
-#endif
 	}
 #endif
 	return IRQ_HANDLED;
@@ -2349,24 +2328,9 @@ static void nvt_restore_cmd_func(struct work_struct *work)
 				       ts->edge_grid_zone_info.y1,
 				       ts->edge_grid_zone_info.y2);
 #endif
-#if NVT_PALM_MODE
-		nvt_game_mode_set(ts->game_mode_state);
-#endif
-#if NVT_SUPPORT_PEN
-#ifdef BUILD_NOVATEK_TOUCH
-		nvt_support_pen_set(ts->pen_state <= 3 ? ts->pen_state & 1 : 0);
-#else
-		nvt_support_pen_set(ts->pen_state);
-#endif
-#endif
-#ifdef BUILD_NOVATEK_TOUCH
-		nvt_haptics_set(ts->haptics_state);
-		nvt_pen_type_set(ts->pen_type);
-		nvt_high_report_rate_set(ts->high_report_rate);
 		mutex_lock(&ts->lock);
-		nvt_restore_game_settings_locked();
+		nvt_restore_modes_locked();
 		mutex_unlock(&ts->lock);
-#endif
 #if NVT_DPR_SWITCH
 		ts->fw_pen_state= 0;
 #endif
