@@ -54,6 +54,7 @@ struct goodix_thp {
 	struct platform_device *pen_info;
 	u8 pen_mac[6], pen_identity[2];
 	u8 pen_samples[32][40], pen_write, pen_count, pen_sequence;
+	bool eraser_disabled, eraser_suppressed;
 	struct input_dev *fingers, *pen;
 	struct regulator *iovdd, *avdd;
 	struct gpio_desc *reset;
@@ -101,6 +102,8 @@ static void thp_haptics_invalidate(struct goodix_thp *thp);
 static int thp_send_command(struct goodix_thp *thp, u8 cmd, u16 data);
 static int thp_sleep(struct goodix_thp *thp, bool suspend);
 static struct thp_control thp_controls[] = {
+	/* A host filter, never sent to the controller. */
+	{ .name = "pen_eraser", .mode = 0600 },
 	{ .name = "gesture_mode", .command = 0xa6, .mode = 0660 },
 	{ .name = "pen_wakeup_mode", .command = 0xa7, .mode = 0660 },
 	{ .name = "panel_direction", .command = 15, .mode = 0660 },
@@ -581,6 +584,11 @@ static ssize_t thp_control_write(struct file *file, const char __user *buffer,
 	mutex_lock(&thp->bus_lock);
 	if (thp->dead || !thp->ready) {
 		ret = -ENODEV;
+	} else if (!control->command) {
+		if (value != 0 && value != 1)
+			ret = -EINVAL;
+		else
+			WRITE_ONCE(thp->eraser_disabled, !value);
 	} else if (thp->pm_suspended) {
 		ret = -EBUSY;
 	} else if (control->command == 0xa6 || control->command == 0xa7) {
@@ -651,7 +659,7 @@ static int thp_controls_create(struct goodix_thp *thp)
 
 	for (i = 0; i < ARRAY_SIZE(thp_controls); i++) {
 		thp_controls[i].thp = thp;
-		thp_controls[i].value = 0;
+		thp_controls[i].value = !thp_controls[i].command;
 		memset(thp_controls[i].values, 0,
 		       sizeof(thp_controls[i].values));
 		memset(thp_controls[i].text, 0, sizeof(thp_controls[i].text));
@@ -1393,6 +1401,7 @@ static void thp_release_inputs(struct goodix_thp *thp)
 	input_report_key(thp->pen, BTN_TOUCH, 0);
 	input_report_key(thp->pen, BTN_TOOL_PEN, 0);
 	input_report_key(thp->pen, BTN_TOOL_RUBBER, 0);
+	thp->eraser_suppressed = false;
 	input_report_key(thp->pen, BTN_STYLUS, 0);
 	input_report_key(thp->pen, BTN_STYLUS2, 0);
 	input_report_key(thp->pen, BTN_STYLUS3, 0);
@@ -1927,6 +1936,13 @@ static long thp_agent_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		input_sync(thp->fingers);
 	}
 	buttons = report[0x1f4];
+	/* Keep palm suppression above and wait for lift before re-enabling. */
+	if (!pen || !(buttons & BIT(0)))
+		thp->eraser_suppressed = false;
+	else if (READ_ONCE(thp->eraser_disabled) || thp->eraser_suppressed) {
+		thp->eraser_suppressed = true;
+		pen = false;
+	}
 	input_report_key(thp->pen, BTN_TOOL_PEN, pen && !(buttons & BIT(0)));
 	input_report_key(thp->pen, BTN_TOOL_RUBBER, pen && (buttons & BIT(0)));
 	input_report_key(thp->pen, BTN_TOUCH, pen && !report[0x1f1]);
