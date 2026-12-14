@@ -1019,9 +1019,12 @@ static ssize_t nvt_edge_reject_store(struct file *file, const char *buffer, size
 	if (res < 0)
 		return res;
 
+	/* Resume and recovery replay the request; the writer retries a failed send. */
 	ts->edge_reject_state = state;
 
-	nvt_edge_reject_set(ts->edge_reject_state);
+	res = nvt_edge_reject_set(ts->edge_reject_state);
+	if (res < 0)
+		return res;
 
 	return count;
 }
@@ -1089,7 +1092,7 @@ int32_t nvt_edge_grid_zone_set(uint8_t deg, uint8_t dir, uint16_t y1, uint16_t y
 }
 static ssize_t nvt_edge_grid_zone_store(struct file *file, const char *buffer, size_t count, loff_t *pos) {
 	int32_t tmp[4];
-	uint8_t ret;
+	int32_t ret;
 	char buf[16] = { 0 };
 
 	if (count >= sizeof(buf))
@@ -1117,10 +1120,12 @@ static ssize_t nvt_edge_grid_zone_store(struct file *file, const char *buffer, s
 		ts->edge_grid_zone_info.y1,
 		ts->edge_grid_zone_info.y2);
 
-	nvt_edge_grid_zone_set(ts->edge_grid_zone_info.degree,
+	ret = nvt_edge_grid_zone_set(ts->edge_grid_zone_info.degree,
 		ts->edge_grid_zone_info.direction,
 		ts->edge_grid_zone_info.y1,
 		ts->edge_grid_zone_info.y2);
+	if (ret < 0)
+		return ret;
 
 	return count;
 }
