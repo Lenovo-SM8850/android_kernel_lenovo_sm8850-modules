@@ -5729,16 +5729,14 @@ static int sde_kms_pd_enable(struct generic_pm_domain *genpd)
 		return rc;
 	}
 
-	rc = pm_runtime_get_sync(sde_kms->dev->dev);
+	rc = pm_runtime_resume_and_get(sde_kms->dev->dev);
 	if (rc < 0) {
-		pm_runtime_put_noidle(sde_kms->dev->dev);
 		dev_err(sde_kms->dev->dev, "PM runtime resume failed: %d\n", rc);
 		SDE_EVT32(rc, genpd->device_count,
 			atomic_read(&sde_kms->dev->dev->power.usage_count),
 			pm_runtime_suspended(sde_kms->dev->dev));
 		return rc;
 	}
-	rc = (rc > 0) ? 0 : rc;
 
 	atomic_inc(&sde_kms->pd_enable_count);
 	SDE_EVT32(rc, genpd->device_count, atomic_read(&sde_kms->dev->dev->power.usage_count),
