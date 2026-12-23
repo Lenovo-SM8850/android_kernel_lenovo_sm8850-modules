@@ -215,9 +215,10 @@ static DEFINE_MUTEX(aw_remove_lock);
 static bool aw_requests_ready(void)
 {
 #ifdef AW_DOUBLE
-	return left && right && !left->removing && !right->removing;
+	return left && right && left->probe_complete && right->probe_complete &&
+		!left->removing && !right->removing;
 #else
-	return g_aw_haptic && !g_aw_haptic->removing;
+	return g_aw_haptic && g_aw_haptic->probe_complete && !g_aw_haptic->removing;
 #endif
 }
 
@@ -4556,7 +4557,7 @@ static void haptic_init(struct aw_haptic *aw_haptic)
 	mutex_unlock(&aw_haptic->lock);
 }
 
-static int aw_i2c_probe(struct i2c_client *i2c)
+static int aw_setup_device(struct i2c_client *i2c)
 {
 	int ret = 0;
 	struct aw_haptic *aw_haptic;
@@ -4741,6 +4742,9 @@ static int aw_i2c_probe(struct i2c_client *i2c)
 #endif
 #endif
 
+	down_write(&aw_request_lock);
+	aw_haptic->probe_complete = true;
+	up_write(&aw_request_lock);
 	aw_info("probe completed successfully!");
 
 	return 0;
@@ -4785,6 +4789,29 @@ static void aw_drain_work(struct aw_haptic *aw_haptic)
 #endif
 	hrtimer_cancel(&aw_haptic->timer);
 	hrtimer_cancel(&aw_haptic->haptic_audio.timer);
+}
+
+static int aw_i2c_probe(struct i2c_client *i2c)
+{
+	struct aw_haptic *aw_haptic;
+	int ret = aw_setup_device(i2c);
+
+	if (!ret)
+		return 0;
+	// devm frees the motor after a failed probe, so its peer must not find it.
+	aw_haptic = i2c_get_clientdata(i2c);
+	down_write(&aw_request_lock);
+#ifdef AW_DOUBLE
+	if (left == aw_haptic)
+		left = NULL;
+	if (right == aw_haptic)
+		right = NULL;
+#else
+	if (g_aw_haptic == aw_haptic)
+		g_aw_haptic = NULL;
+#endif
+	up_write(&aw_request_lock);
+	return ret;
 }
 
 #ifdef KERNEL_OVER_6_1

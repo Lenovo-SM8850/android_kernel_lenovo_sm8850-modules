@@ -702,6 +702,7 @@ void aw_haptic_request_end(void);
 
 struct aw_haptic {
 	bool removing;
+	bool probe_complete;
 	atomic_t users;
 	atomic_t fw_pending;
 	wait_queue_head_t users_wait;
