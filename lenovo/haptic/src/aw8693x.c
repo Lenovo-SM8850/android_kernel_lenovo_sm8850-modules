@@ -1842,7 +1842,7 @@ static ssize_t rtp_dual_test_store(struct device *dev, struct device_attribute *
 	if (!aw_haptic_request_begin())
 		return -ENODEV;
 	mutex_lock(&right->lock);
-	right->dual_flag = false;
+	aw_set_dual_wait(false);
 	aw_drop_ff_request(right);
 	if ((val > 0) && (val < right->rtp_num)) {
 		aw8693x_set_pwm(left, AW_PWM_12K);

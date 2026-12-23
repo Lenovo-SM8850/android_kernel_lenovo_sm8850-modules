@@ -707,23 +707,41 @@ static int parse_chipid(struct aw_haptic *aw_haptic)
 	return -EINVAL;
 }
 
+#ifdef AW_DOUBLE
+static DECLARE_WAIT_QUEUE_HEAD(aw_pair_wait);
+
+void aw_set_dual_wait(bool enable)
+{
+	if (left)
+		WRITE_ONCE(left->dual_flag, enable);
+	if (right)
+		WRITE_ONCE(right->dual_flag, enable);
+	if (!enable)
+		wake_up_all(&aw_pair_wait);
+}
+
+static void aw_wait_for_peer(struct aw_haptic *aw_haptic)
+{
+	struct aw_haptic *peer = aw_haptic == left ? right : left;
+
+	if (!READ_ONCE(aw_haptic->dual_flag))
+		return;
+	WRITE_ONCE(aw_haptic->dual_flag, false);
+	wake_up_all(&aw_pair_wait);
+	// The other work item may have been cancelled or failed to start.
+	if (peer && !wait_event_timeout(aw_pair_wait, !READ_ONCE(peer->dual_flag),
+					msecs_to_jiffies(50)))
+		WRITE_ONCE(peer->dual_flag, false);
+}
+#endif
+
 static void ram_play(struct aw_haptic *aw_haptic, uint8_t mode)
 {
 #ifdef AW_DOUBLE
-	int ret = 0;
 	if (mode == AW_RAM_MODE)
 		aw_haptic->func->set_wav_loop(aw_haptic, 0x00, 0x00);
 	aw_haptic->func->play_mode(aw_haptic, mode);
-	if (aw_haptic->dual_flag) {
-		aw_haptic->dual_flag = false;
-		ret = down_trylock(&left->sema);
-		if (ret == 0) {
-			ret = down_interruptible(&left->sema);
-		} else {
-			up(&left->sema);
-			up(&left->sema);
-		}
-	}
+	aw_wait_for_peer(aw_haptic);
 #else
 	aw_haptic->func->play_mode(aw_haptic, mode);
 #endif
@@ -1485,16 +1503,8 @@ static int rtp_play(struct aw_haptic *aw_haptic)
 #endif
 #ifdef AW_DOUBLE
 #ifndef DUAL_RTP_TEST
-	if (aw_haptic->rtp_cnt == 0 && aw_haptic->dual_flag) {
-		aw_haptic->dual_flag = false;
-		if (down_trylock(&left->sema) == 0) {
-			down_interruptible(&left->sema);
-		} else {
-			up(&left->sema);
-			up(&left->sema);
-		}
-		aw_info("dual rtp play start");
-	}
+		if (!aw_haptic->rtp_cnt)
+			aw_wait_for_peer(aw_haptic);
 #endif
 #endif
 		aw_haptic->func->set_rtp_data(aw_haptic,
@@ -3721,7 +3731,6 @@ AW_REQUEST(ssize_t, dual_activate_store, (struct device *dev, struct device_attr
 	struct aw_haptic *aw_haptic = container_of(cdev, struct aw_haptic, vib_dev);
 	uint32_t val = 0;
 	int rc = 0;
-	int ret __maybe_unused = 0;
 
 	rc = kstrtouint(buf, 0, &val);
 	if (rc < 0)
@@ -3734,12 +3743,9 @@ AW_REQUEST(ssize_t, dual_activate_store, (struct device *dev, struct device_attr
 	aw_drop_ff_request(left);
 	aw_drop_ff_request(right);
 	mutex_lock(&aw_haptic->lock);
-	ret = down_trylock(&left->sema);
-	up(&left->sema);
 	left->state = val;
 	right->state = val;
-	left->dual_flag = true;
-	right->dual_flag = true;
+	aw_set_dual_wait(val != 0);
 	mutex_unlock(&aw_haptic->lock);
 	queue_work(left->work_queue, &left->vibrator_work);
 	queue_work(right->work_queue, &right->vibrator_work);
@@ -3941,13 +3947,10 @@ AW_REQUEST(ssize_t, dual_rtp_store, (struct device *dev, struct device_attribute
 	struct aw_haptic *aw_haptic = container_of(cdev, struct aw_haptic, vib_dev);
 	int rtp_l = 0;
 	int rtp_r = 0;
-	int ret __maybe_unused = 0;
 
 	aw_drop_ff_request(left);
 	aw_drop_ff_request(right);
 	mutex_lock(&aw_haptic->lock);
-	ret = down_trylock(&left->sema);
-	up(&left->sema);
 	if (sscanf(buf, "%d %d", &rtp_l, &rtp_r) == 2) {
 		if (rtp_l > 0 && rtp_l < aw_haptic->rtp_num) {
 			left->state = 1;
@@ -3968,8 +3971,11 @@ AW_REQUEST(ssize_t, dual_rtp_store, (struct device *dev, struct device_attribute
 			aw_err("input number error:%d", rtp_r);
 		}
 	}
-	left->dual_flag = true;
-	right->dual_flag = true;
+#ifndef DUAL_RTP_TEST
+	aw_set_dual_wait(left->state && right->state);
+#else
+	aw_set_dual_wait(false);
+#endif
 	mutex_unlock(&aw_haptic->lock);
 	queue_work(left->work_queue, &left->rtp_work);
 	queue_work(right->work_queue, &right->rtp_work);
@@ -4565,7 +4571,6 @@ static int vibrator_init(struct aw_haptic *aw_haptic)
 	INIT_WORK(&aw_haptic->rtp_work, rtp_work_routine);
 	mutex_init(&aw_haptic->lock);
 	mutex_init(&aw_haptic->rtp_lock);
-	sema_init(&aw_haptic->sema, 1);
 
 	return 0;
 }
@@ -4874,6 +4879,7 @@ static int aw_remove(struct i2c_client *i2c)
 	down_write(&aw_request_lock);
 	aw_haptic->removing = true;
 #ifdef AW_DOUBLE
+	aw_set_dual_wait(false);
 	peer = aw_haptic == left ? right : left;
 	if (peer)
 		peer->removing = true;
