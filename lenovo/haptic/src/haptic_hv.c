@@ -1219,7 +1219,18 @@ AW_REQUEST(int, input_upload_effect, (struct input_dev *dev, struct ff_effect *e
 	return ret;
 }
 
-AW_REQUEST(int, input_playback, (struct input_dev *dev, int effect_id, int val), (dev, effect_id, val), -ENODEV)
+// The input core calls playback and set_gain with event_lock held.
+static bool aw_input_request_begin(void)
+{
+	if (!down_read_trylock(&aw_request_lock))
+		return false;
+	if (aw_requests_ready())
+		return true;
+	up_read(&aw_request_lock);
+	return false;
+}
+
+static int input_playback_live(struct input_dev *dev, int effect_id, int val)
 {
 	struct aw_haptic *aw_haptic = input_get_drvdata(dev);
 
@@ -1251,6 +1262,17 @@ AW_REQUEST(int, input_playback, (struct input_dev *dev, int effect_id, int val),
 	}
 
 	return 0;
+}
+
+static int input_playback(struct input_dev *dev, int effect_id, int val)
+{
+	int ret;
+
+	if (!aw_input_request_begin())
+		return -ENODEV;
+	ret = input_playback_live(dev, effect_id, val);
+	aw_haptic_request_end();
+	return ret;
 }
 
 AW_REQUEST(int, input_erase, (struct input_dev *dev, int effect_id), (dev, effect_id), -ENODEV)
@@ -1285,10 +1307,10 @@ static void input_set_gain_live(struct input_dev *dev, uint16_t gain)
 }
 static void input_set_gain(struct input_dev *dev, uint16_t gain)
 {
-	down_read(&aw_request_lock);
-	if (aw_requests_ready())
-		input_set_gain_live(dev, gain);
-	up_read(&aw_request_lock);
+	if (!aw_input_request_begin())
+		return;
+	input_set_gain_live(dev, gain);
+	aw_haptic_request_end();
 }
 
 static int input_framework_init(struct aw_haptic *aw_haptic)
