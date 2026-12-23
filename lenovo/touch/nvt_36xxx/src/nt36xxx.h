@@ -255,6 +255,7 @@ struct nvt_ts_data {
 	uint8_t *xbuf;
 	struct mutex xbuf_lock;
 	bool irq_enabled;
+	bool irq_wake_enabled;
 	bool pen_support;
 	bool is_cascade;
 	uint8_t x_gang_num;

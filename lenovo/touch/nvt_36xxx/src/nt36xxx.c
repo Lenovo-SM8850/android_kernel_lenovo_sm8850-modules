@@ -229,6 +229,19 @@ static void nvt_irq_enable(bool enable)
 	NVT_LOG("enable=%d, desc->depth=%d\n", enable, desc->depth);
 }
 
+#if WAKEUP_GESTURE
+static void nvt_disarm_irq_wake(void)
+{
+	if (!ts->irq_wake_enabled)
+		return;
+	if (disable_irq_wake(ts->client->irq)) {
+		NVT_ERR("Failed to disable touch wakeup\n");
+		return;
+	}
+	ts->irq_wake_enabled = false;
+}
+#endif
+
 /*******************************************************
 Description:
 	Novatek touchscreen spi read/write core function.
@@ -1693,6 +1706,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	}
 #endif /* NVT_PM_WAIT_BUS_RESUME_COMPLETE */
 
+	// Suspend may have disabled the IRQ while this thread waited for the lock.
+	if (!ts->irq_enabled)
+		goto XFER_ERROR;
+
 #if NVT_SUPER_RESOLUTION_N
 	ret = CTP_SPI_READ(ts->client, point_data, POINT_DATA_LEN + 1);
 #else /* #if NVT_SUPER_RESOLUTION_N */
@@ -1730,7 +1747,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		nvt_read_fw_history_all();
 #if WAKEUP_GESTURE
 		/* A reset while suspended leaves the new firmware out of wakeup gesture mode. */
-		if (!bTouchIsAwake && nvt_gesture_flag) {
+		if (!bTouchIsAwake && ts->irq_wake_enabled) {
 			uint8_t gesture_cmd[2] = {EVENT_MAP_HOST_CMD, 0x13};
 
 			CTP_SPI_WRITE(ts->client, gesture_cmd, 2);
@@ -3084,6 +3101,7 @@ err_create_nvt_fwu_wq_failed:
 	power_supply_unreg_notifier(&ts->charger_notif);
 #endif
 #if WAKEUP_GESTURE
+	nvt_disarm_irq_wake();
 	device_init_wakeup(&ts->client->dev, 0);
 #endif
 	free_irq(client->irq, ts);
@@ -3203,6 +3221,7 @@ static void nvt_ts_remove(struct spi_device *client)
 #endif
 
 #if WAKEUP_GESTURE
+	nvt_disarm_irq_wake();
 	device_init_wakeup(&ts->client->dev, 0);
 #endif
 
@@ -3310,6 +3329,7 @@ static void nvt_ts_shutdown(struct spi_device *client)
 #endif
 
 #if WAKEUP_GESTURE
+	nvt_disarm_irq_wake();
 	device_init_wakeup(&ts->client->dev, 0);
 #endif
 }
@@ -3333,6 +3353,8 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	uint32_t i = 0;
 #endif
 
+	bool gesture = false;
+
 	tp_resume_flag = false;
 #ifdef BUILD_LAPIS_TOUCH
 #if NVT_HALL_CHECK
@@ -3345,11 +3367,13 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	}
 
 #if WAKEUP_GESTURE
-	if (nvt_gesture_flag == false)
-		nvt_irq_enable(false);
-#else
-	nvt_irq_enable(false);
+	gesture = READ_ONCE(nvt_gesture_flag);
+#if defined(BUILD_LAPIS_TOUCH) && NVT_HALL_CHECK
+	gesture = gesture && hall_work_status;
 #endif
+#endif
+	if (!gesture)
+		nvt_irq_enable(false);
 
 #if NVT_TOUCH_ESD_PROTECT
 	NVT_LOG("cancel delayed work sync\n");
@@ -3364,42 +3388,40 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	bTouchIsAwake = 0;
 
 #if WAKEUP_GESTURE
-	//---write command to enter "wakeup gesture mode"---
-#ifdef BUILD_LAPIS_TOUCH
-  #if NVT_HALL_CHECK
-	if ((nvt_gesture_flag == true) && !(hall_work_status == 0)) {
-  #else
-        if (nvt_gesture_flag == true) {
-  #endif
-#else
-	if (nvt_gesture_flag == true) {
-#endif
+	if (gesture) {
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = 0x13;
-		CTP_SPI_WRITE(ts->client, buf, 2);
-		enable_irq_wake(ts->client->irq);
-		NVT_LOG("Enabled touch wakeup gesture\n");
-#ifdef BUILD_LAPIS_TOUCH
-#if NVT_HALL_CHECK
-		nvt_hall_pm = 0;
-		nvt_hall_pm_status = 0;
-		queue_delayed_work(nvt_hall_check_wq, &nvt_hall_check_work,
-			msecs_to_jiffies(NVT_HALL_WORK_DELAY));
-		NVT_LOG("Enabled nvt_hall_check_work\n");
+		if (nvt_set_page(ts->mmap->EVENT_BUF_ADDR) ||
+		    CTP_SPI_WRITE(ts->client, buf, 2) ||
+		    (!ts->irq_wake_enabled && enable_irq_wake(ts->client->irq))) {
+			NVT_ERR("Touch wakeup failed, entering deep sleep\n");
+			gesture = false;
+			// The IRQ thread may be waiting for ts->lock.
+			if (ts->irq_enabled) {
+				disable_irq_nosync(ts->client->irq);
+				ts->irq_enabled = false;
+			}
+		} else {
+			ts->irq_wake_enabled = true;
+#if defined(BUILD_LAPIS_TOUCH) && NVT_HALL_CHECK
+			nvt_hall_pm = 0;
+			nvt_hall_pm_status = 0;
+			queue_delayed_work(nvt_hall_check_wq, &nvt_hall_check_work,
+					   msecs_to_jiffies(NVT_HALL_WORK_DELAY));
 #endif
+		}
+	}
 #endif
-	} else {
+	if (!gesture) {
+#if WAKEUP_GESTURE
+		nvt_disarm_irq_wake();
+#endif
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = 0x11;
-		CTP_SPI_WRITE(ts->client, buf, 2);
+		if (nvt_set_page(ts->mmap->EVENT_BUF_ADDR) ||
+		    CTP_SPI_WRITE(ts->client, buf, 2))
+			NVT_ERR("Failed to enter deep sleep\n");
 	}
-
-#else // WAKEUP_GESTURE \
-	//---write command to enter "deep sleep mode"---
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = 0x11;
-	CTP_SPI_WRITE(ts->client, buf, 2);
-#endif // WAKEUP_GESTURE
 
 	msleep(50);
 	ts->nvt_ts_load_state_check = 0;
@@ -3519,6 +3541,9 @@ static int32_t nvt_ts_resume(struct device *dev)
 	}
 
 	mutex_lock(&ts->lock);
+#if WAKEUP_GESTURE
+	nvt_disarm_irq_wake();
+#endif
 
 	NVT_LOG("start\n");
 
