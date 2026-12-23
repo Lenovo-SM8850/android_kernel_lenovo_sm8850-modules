@@ -216,9 +216,11 @@ static bool aw_requests_ready(void)
 {
 #ifdef AW_DOUBLE
 	return left && right && left->probe_complete && right->probe_complete &&
-		!left->removing && !right->removing;
+		!left->removing && !right->removing &&
+		!left->suspended && !right->suspended;
 #else
-	return g_aw_haptic && g_aw_haptic->probe_complete && !g_aw_haptic->removing;
+	return g_aw_haptic && g_aw_haptic->probe_complete &&
+		!g_aw_haptic->removing && !g_aw_haptic->suspended;
 #endif
 }
 
@@ -1391,7 +1393,7 @@ static void timer_stop_work_routine(struct work_struct *work)
 static enum hrtimer_restart vibrator_timer_func(struct hrtimer *timer)
 {
 	struct aw_haptic *aw_haptic = container_of(timer, struct aw_haptic, timer);
-	if (READ_ONCE(aw_haptic->removing))
+	if (READ_ONCE(aw_haptic->removing) || READ_ONCE(aw_haptic->suspended))
 		return HRTIMER_NORESTART;
 
 	WRITE_ONCE(aw_haptic->state, 0);
@@ -1557,7 +1559,7 @@ static void aw_play_rtp(struct aw_haptic *aw_haptic)
 	int ret = -1;
 	const struct firmware *rtp_file;
 
-	if (READ_ONCE(aw_haptic->removing))
+	if (READ_ONCE(aw_haptic->removing) || READ_ONCE(aw_haptic->suspended))
 		return;
 
 	if (!aw_haptic->ram.base_addr) {
@@ -1750,7 +1752,7 @@ static void richtap_rtp_work(struct work_struct *work)
 {
 	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, richtap_rtp_work);
 	uint32_t retry = 0, tmp_len = 0;
-	if (READ_ONCE(aw_haptic->removing))
+	if (READ_ONCE(aw_haptic->removing) || READ_ONCE(aw_haptic->suspended))
 		return;
 
     aw_haptic->curr_buf = aw_haptic->start_buf;
@@ -1980,7 +1982,7 @@ static irqreturn_t irq_handle(int irq, void *data)
 	int irq_state = 0;
 	struct aw_haptic *aw_haptic = data;
 
-	if (READ_ONCE(aw_haptic->removing))
+	if (READ_ONCE(aw_haptic->removing) || READ_ONCE(aw_haptic->suspended))
 		return IRQ_HANDLED;
 
 #ifdef AAC_RICHTAP_SUPPORT
@@ -2033,7 +2035,8 @@ static irqreturn_t irq_handle(int irq, void *data)
 		}
 		if (aw_haptic->play_mode != AW_RTP_MODE)
 			aw_haptic->func->set_rtp_aei(aw_haptic, false);
-	} while (irq_state);
+	} while (irq_state && !READ_ONCE(aw_haptic->removing) &&
+		 !READ_ONCE(aw_haptic->suspended));
 
 	return IRQ_HANDLED;
 }
@@ -2243,7 +2246,7 @@ static enum hrtimer_restart audio_timer_func(struct hrtimer *timer)
 {
 	struct aw_haptic *aw_haptic =
 	    container_of(timer, struct aw_haptic, haptic_audio.timer);
-	if (READ_ONCE(aw_haptic->removing))
+	if (READ_ONCE(aw_haptic->removing) || READ_ONCE(aw_haptic->suspended))
 		return HRTIMER_NORESTART;
 
 	aw_dbg("enter");
@@ -2257,7 +2260,7 @@ static enum hrtimer_restart audio_timer_func(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
-static void audio_work_routine(struct work_struct *work)
+static void aw_audio_play(struct work_struct *work)
 {
 	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, haptic_audio.work);
 	struct aw_haptic_audio *haptic_audio = NULL;
@@ -2414,6 +2417,15 @@ static void aw_stop_motor(struct aw_haptic *aw_haptic)
 	aw_haptic->state = 0;
 	mutex_unlock(&aw_haptic->lock);
 	queue_work(aw_haptic->work_queue, &aw_haptic->vibrator_work);
+}
+
+static void audio_work_routine(struct work_struct *work)
+{
+	// Either controller can start both motors.
+	if (!aw_haptic_request_begin())
+		return;
+	aw_audio_play(work);
+	aw_haptic_request_end();
 }
 
 static void dual_haptic_effect(int effect_mode)
@@ -4162,7 +4174,7 @@ static void tiktap_work_routine(struct work_struct *work)
 	unsigned char glb_state_val = 0;
 	unsigned int write_start;
 	unsigned int buf_cnt = 0;
-	if (READ_ONCE(aw_haptic->removing))
+	if (READ_ONCE(aw_haptic->removing) || READ_ONCE(aw_haptic->suspended))
 		return;
 
 	mutex_lock(&aw_haptic->lock);
@@ -4808,7 +4820,7 @@ richtap_err1:
 #endif
 }
 
-static void aw_drain_work(struct aw_haptic *aw_haptic)
+static void aw_drain_playback(struct aw_haptic *aw_haptic)
 {
 #ifdef AAC_RICHTAP_SUPPORT
 	atomic_set(&aw_haptic->richtap_rtp_mode, false);
@@ -4818,15 +4830,16 @@ static void aw_drain_work(struct aw_haptic *aw_haptic)
 #endif
 	hrtimer_cancel(&aw_haptic->timer);
 	hrtimer_cancel(&aw_haptic->haptic_audio.timer);
-	cancel_delayed_work_sync(&aw_haptic->ram_work);
-	wait_event(aw_haptic->users_wait, !atomic_read(&aw_haptic->fw_pending));
-	/* A firmware retry could have queued ram_work before seeing removing. */
-	cancel_delayed_work_sync(&aw_haptic->ram_work);
 #ifdef AW_INPUT_FRAMEWORK
 	cancel_work_sync(&aw_haptic->gain_work);
 	cancel_work_sync(&aw_haptic->input_vib_work);
+	atomic_set(&aw_haptic->ff_request, AW_FF_IDLE);
 #endif
 	cancel_work_sync(&aw_haptic->haptic_audio.work);
+	mutex_lock(&aw_haptic->haptic_audio.lock);
+	audio_ctrl_list_clr(&aw_haptic->haptic_audio);
+	memset(&aw_haptic->haptic_audio.ctr, 0, sizeof(aw_haptic->haptic_audio.ctr));
+	mutex_unlock(&aw_haptic->haptic_audio.lock);
 	cancel_work_sync(&aw_haptic->rtp_work);
 	cancel_work_sync(&aw_haptic->vibrator_work);
 	cancel_work_sync(&aw_haptic->timer_stop_work);
@@ -4836,6 +4849,13 @@ static void aw_drain_work(struct aw_haptic *aw_haptic)
 #ifdef AW_TIKTAP
 	aw_haptic->tiktap_stop_flag = true;
 	cancel_work_sync(&aw_haptic->tiktap_work);
+	// A cancelled work item leaves the pair on the broadcast address.
+	if (aw_haptic->tiktap_mix_flag) {
+		mutex_lock(&aw_haptic->lock);
+		tiktap_enable_mix_play(aw_haptic, false);
+		aw_haptic->tiktap_mix_flag = false;
+		mutex_unlock(&aw_haptic->lock);
+	}
 #endif
 	hrtimer_cancel(&aw_haptic->timer);
 	hrtimer_cancel(&aw_haptic->haptic_audio.timer);
@@ -4862,6 +4882,15 @@ static int aw_i2c_probe(struct i2c_client *i2c)
 #endif
 	up_write(&aw_request_lock);
 	return ret;
+}
+
+static void aw_drain_work(struct aw_haptic *aw_haptic)
+{
+	cancel_delayed_work_sync(&aw_haptic->ram_work);
+	wait_event(aw_haptic->users_wait, !atomic_read(&aw_haptic->fw_pending));
+	/* A firmware retry could have queued ram_work before seeing removing. */
+	cancel_delayed_work_sync(&aw_haptic->ram_work);
+	aw_drain_playback(aw_haptic);
 }
 
 #ifdef KERNEL_OVER_6_1
@@ -4934,7 +4963,6 @@ static int aw_remove(struct i2c_client *i2c)
 	aw_haptic->i2c->addr = aw_haptic->record_i2c_addr;
 	aw_haptic->func->play_stop(aw_haptic);
 	destroy_workqueue(aw_haptic->work_queue);
-	audio_ctrl_list_clr(&aw_haptic->haptic_audio);
 	kfree(aw_haptic->i2c_info.reg_data);
 	mutex_destroy(&aw_haptic->lock);
 	mutex_destroy(&aw_haptic->rtp_lock);
@@ -4973,21 +5001,37 @@ static int aw_remove(struct i2c_client *i2c)
 
 static int aw_i2c_suspend(struct device *dev)
 {
-	int ret = 0;
 	struct aw_haptic *aw_haptic = dev_get_drvdata(dev);
 
+	down_write(&aw_request_lock);
+	WRITE_ONCE(aw_haptic->suspended, true);
+#ifdef AW_DOUBLE
+	aw_set_dual_wait(false);
+#endif
+	up_write(&aw_request_lock);
+
+	if (!(aw_haptic->flags & AW_FLAG_SKIP_INTERRUPTS))
+		synchronize_irq(gpio_to_irq(aw_haptic->irq_gpio));
+	aw_drain_playback(aw_haptic);
 	mutex_lock(&aw_haptic->lock);
+	aw_haptic->state = 0;
+	aw_haptic->rtp_init = false;
+	aw_haptic->func->set_rtp_aei(aw_haptic, false);
 	aw_haptic->func->play_stop(aw_haptic);
 	mutex_unlock(&aw_haptic->lock);
 
-	return ret;
+	return 0;
 }
 
 static int aw_i2c_resume(struct device *dev)
 {
-	int ret = 0;
+	struct aw_haptic *aw_haptic = dev_get_drvdata(dev);
 
-	return ret;
+	down_write(&aw_request_lock);
+	WRITE_ONCE(aw_haptic->suspended, false);
+	up_write(&aw_request_lock);
+
+	return 0;
 }
 
 static SIMPLE_DEV_PM_OPS(aw_pm_ops, aw_i2c_suspend, aw_i2c_resume);

@@ -708,6 +708,7 @@ void aw_drop_ff_request(struct aw_haptic *aw_haptic);
 
 struct aw_haptic {
 	bool removing;
+	bool suspended;
 	bool probe_complete;
 	atomic_t users;
 	atomic_t fw_pending;
