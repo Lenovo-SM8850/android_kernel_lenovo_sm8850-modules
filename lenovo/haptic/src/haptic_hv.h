@@ -700,6 +700,9 @@ struct aw_haptic_dts_info {
 bool aw_haptic_request_begin(void);
 void aw_haptic_request_end(void);
 
+struct aw_haptic;
+void aw_drop_ff_request(struct aw_haptic *aw_haptic);
+
 struct aw_haptic {
 	bool removing;
 	bool probe_complete;
@@ -788,7 +791,8 @@ struct aw_haptic {
 	struct hrtimer timer;
 	struct mutex rtp_lock;
 	struct work_struct rtp_work;
-	struct work_struct stop_work;
+	struct work_struct timer_stop_work;
+	atomic_t ff_request;
 	struct delayed_work ram_work;
 	struct work_struct vibrator_work;
 	struct workqueue_struct *work_queue;

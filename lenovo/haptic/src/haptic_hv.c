@@ -236,6 +236,18 @@ void aw_haptic_request_end(void)
 	up_read(&aw_request_lock);
 }
 
+// Any other value of ff_request is the enum aw_haptic_work_mode to play.
+enum aw_ff_request {
+	AW_FF_STOP = -1,
+	AW_FF_IDLE,
+};
+
+// For requests whose own work stops this motor first, so nothing is left to stop.
+void aw_drop_ff_request(struct aw_haptic *aw_haptic)
+{
+	atomic_set(&aw_haptic->ff_request, AW_FF_IDLE);
+}
+
 #define AW_REQUEST(type, name, args, call, error) \
 	static type name##_live args; \
 	static type name args \
@@ -1073,15 +1085,7 @@ static void rtp_trim_lra_cali(struct aw_haptic *aw_haptic)
 }
 
 #ifdef AW_INPUT_FRAMEWORK
-static void input_stop_work_routine(struct work_struct *work)
-{
-	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, stop_work);
-
-	mutex_lock(&aw_haptic->lock);
-	hrtimer_cancel(&aw_haptic->timer);
-	aw_haptic->func->play_stop(aw_haptic);
-	mutex_unlock(&aw_haptic->lock);
-}
+static void aw_play_rtp(struct aw_haptic *aw_haptic);
 
 static void input_gain_work_routine(struct work_struct *work)
 {
@@ -1095,23 +1099,39 @@ static void input_gain_work_routine(struct work_struct *work)
 static void input_vib_work_routine(struct work_struct *work)
 {
 	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, input_vib_work);
+	int request;
+
 	if (READ_ONCE(aw_haptic->removing))
 		return;
 
-	aw_info("aw_haptic->activate_mode: %d", aw_haptic->activate_mode);
 	mutex_lock(&aw_haptic->lock);
-	/* Enter standby mode */
+	// Consumed by an earlier run, or superseded by a request from sysfs.
+	request = atomic_xchg(&aw_haptic->ff_request, AW_FF_IDLE);
+	if (request == AW_FF_IDLE) {
+		mutex_unlock(&aw_haptic->lock);
+		return;
+	}
 	hrtimer_cancel(&aw_haptic->timer);
+	// Discard a timer expiry queued behind us on the same ordered queue.
+	cancel_work(&aw_haptic->timer_stop_work);
+	// The callback cleared the state for a stop; a newer request may have set it.
+	if (request != AW_FF_STOP)
+		WRITE_ONCE(aw_haptic->state, 1);
+	if (request == AW_RTP_MODE) {
+		mutex_unlock(&aw_haptic->lock);
+		aw_play_rtp(aw_haptic);
+		return;
+	}
 	aw_haptic->func->play_stop(aw_haptic);
-	if (aw_haptic->state) {
+	if (request != AW_FF_STOP) {
 		aw_haptic->func->upload_lra(aw_haptic, AW_F0_CALI_LRA);
-		if (aw_haptic->activate_mode == AW_RAM_MODE) {
+		if (request == AW_RAM_MODE) {
 			ram_vbat_comp(aw_haptic, false);
 			aw_haptic->func->set_wav_seq(aw_haptic, 0x00, aw_haptic->index);
 			aw_haptic->func->set_wav_seq(aw_haptic, 0x01, 0x00);
 			aw_haptic->func->set_wav_loop(aw_haptic, 0x00, 0x00);
 			ram_play(aw_haptic, AW_RAM_MODE);
-		} else if (aw_haptic->activate_mode == AW_RAM_LOOP_MODE) {
+		} else if (request == AW_RAM_LOOP_MODE) {
 			ram_vbat_comp(aw_haptic, true);
 			aw_haptic->func->set_repeat_seq(aw_haptic, aw_haptic->index);
 			ram_play(aw_haptic, AW_RAM_LOOP_MODE);
@@ -1234,34 +1254,22 @@ static bool aw_input_request_begin(void)
 static int input_playback_live(struct input_dev *dev, int effect_id, int val)
 {
 	struct aw_haptic *aw_haptic = input_get_drvdata(dev);
+	int request = AW_FF_STOP;
 
-	if (!aw_haptic->ram_init) {
-		aw_err("ram init failed, not allow to play!");
-		return -ERANGE;
-	}
 	if (val > 0) {
-		aw_haptic->state = 1;
-	} else {
-		/* The stop work must not clear a playback queued behind it. */
-		aw_haptic->state = 0;
-		queue_work(aw_haptic->work_queue, &aw_haptic->stop_work);
-		return 0;
+		if (!aw_haptic->ram_init) {
+			aw_err("ram init failed, not allow to play!");
+			return -ERANGE;
+		}
+		request = aw_haptic->activate_mode;
+		if (request == AW_STANDBY_MODE) {
+			aw_err("Unsupported mode: %d", request);
+			return 0;
+		}
 	}
-	switch (aw_haptic->activate_mode) {
-	case AW_RAM_MODE:
-		queue_work(aw_haptic->work_queue, &aw_haptic->input_vib_work);
-		break;
-	case AW_RAM_LOOP_MODE:
-		queue_work(aw_haptic->work_queue, &aw_haptic->input_vib_work);
-		break;
-	case AW_RTP_MODE:
-		queue_work(aw_haptic->work_queue, &aw_haptic->rtp_work);
-		break;
-	default:
-		aw_err("Unsupported mode: %d", aw_haptic->activate_mode);
-		break;
-	}
-
+	WRITE_ONCE(aw_haptic->state, val > 0);
+	atomic_set(&aw_haptic->ff_request, request);
+	queue_work(aw_haptic->work_queue, &aw_haptic->input_vib_work);
 	return 0;
 }
 
@@ -1339,7 +1347,7 @@ static int input_framework_init(struct aw_haptic *aw_haptic)
 	input_dev->ff->erase = input_erase;
 	input_dev->ff->set_gain = input_set_gain;
 	INIT_WORK(&aw_haptic->gain_work, input_gain_work_routine);
-	INIT_WORK(&aw_haptic->stop_work, input_stop_work_routine);
+	atomic_set(&aw_haptic->ff_request, AW_FF_IDLE);
 	INIT_WORK(&aw_haptic->input_vib_work, input_vib_work_routine);
 	ret = input_register_device(input_dev);
 	if (ret < 0) {
@@ -1352,14 +1360,24 @@ static int input_framework_init(struct aw_haptic *aw_haptic)
 }
 #endif
 
+static void timer_stop_work_routine(struct work_struct *work)
+{
+	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, timer_stop_work);
+
+	mutex_lock(&aw_haptic->lock);
+	if (!READ_ONCE(aw_haptic->state))
+		aw_haptic->func->play_stop(aw_haptic);
+	mutex_unlock(&aw_haptic->lock);
+}
+
 static enum hrtimer_restart vibrator_timer_func(struct hrtimer *timer)
 {
 	struct aw_haptic *aw_haptic = container_of(timer, struct aw_haptic, timer);
 	if (READ_ONCE(aw_haptic->removing))
 		return HRTIMER_NORESTART;
 
-	aw_haptic->state = 0;
-	queue_work(aw_haptic->work_queue, &aw_haptic->vibrator_work);
+	WRITE_ONCE(aw_haptic->state, 0);
+	queue_work(aw_haptic->work_queue, &aw_haptic->timer_stop_work);
 
 	return HRTIMER_NORESTART;
 }
@@ -1524,11 +1542,11 @@ static int wait_enter_rtp_mode(struct aw_haptic *aw_haptic)
 	return 0;
 }
 
-static void rtp_work_routine(struct work_struct *work)
+static void aw_play_rtp(struct aw_haptic *aw_haptic)
 {
 	int ret = -1;
 	const struct firmware *rtp_file;
-	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, rtp_work);
+
 	if (READ_ONCE(aw_haptic->removing))
 		return;
 
@@ -1595,6 +1613,11 @@ static void rtp_work_routine(struct work_struct *work)
 		aw_haptic->func->set_rtp_aei(aw_haptic, true);
 	pm_qos_enable(aw_haptic, false);
 	mutex_unlock(&aw_haptic->rtp_lock);
+}
+
+static void rtp_work_routine(struct work_struct *work)
+{
+	aw_play_rtp(container_of(work, struct aw_haptic, rtp_work));
 }
 
 #ifdef AAC_RICHTAP_SUPPORT
@@ -2374,6 +2397,15 @@ static void audio_work_routine(struct work_struct *work)
 
 }
 
+static void aw_stop_motor(struct aw_haptic *aw_haptic)
+{
+	mutex_lock(&aw_haptic->lock);
+	aw_drop_ff_request(aw_haptic);
+	aw_haptic->state = 0;
+	mutex_unlock(&aw_haptic->lock);
+	queue_work(aw_haptic->work_queue, &aw_haptic->vibrator_work);
+}
+
 static void dual_haptic_effect(int effect_mode)
 {
 	uint32_t rtp_num_max = sizeof(aw_rtp_name) / AW_RTP_NAME_MAX;
@@ -2381,40 +2413,44 @@ static void dual_haptic_effect(int effect_mode)
 	switch (effect_mode)
 	{
 		case SHORT_L_VIB_RAM_MODE:
+			aw_stop_motor(right);
 			left->activate_mode = AW_RAM_MODE;
 			left->func->set_repeat_seq(left, left->index);
-			schedule_work(&left->vibrator_work);
+			queue_work(left->work_queue, &left->vibrator_work);
 			break;
 		case SHORT_R_VIB_RAM_MODE:
+			aw_stop_motor(left);
 			right->activate_mode = AW_RAM_MODE;
 			right->func->set_repeat_seq(right, right->index);
-			schedule_work(&right->vibrator_work);
+			queue_work(right->work_queue, &right->vibrator_work);
 			break;
 		case SHORT_D_VIB_RAM_MODE:
 			left->activate_mode = AW_RAM_MODE;
 			left->func->set_repeat_seq(left, left->index);
 			right->activate_mode = AW_RAM_MODE;
 			right->func->set_repeat_seq(right, right->index);
-			schedule_work(&left->vibrator_work);
-			schedule_work(&right->vibrator_work);
+			queue_work(left->work_queue, &left->vibrator_work);
+			queue_work(right->work_queue, &right->vibrator_work);
 			break;
 		case LONG_L_VIB_RAM_MODE:
+			aw_stop_motor(right);
 			left->activate_mode = AW_RAM_LOOP_MODE;
 			left->func->set_repeat_seq(left, left->index);
-			schedule_work(&left->vibrator_work);
+			queue_work(left->work_queue, &left->vibrator_work);
 			break;
 		case LONG_R_VIB_RAM_MODE:
+			aw_stop_motor(left);
 			right->activate_mode = AW_RAM_LOOP_MODE;
 			right->func->set_repeat_seq(right, right->index);
-			schedule_work(&right->vibrator_work);
+			queue_work(right->work_queue, &right->vibrator_work);
 			break;
 		case LONG_D_VIB_RAM_MODE:
 			left->activate_mode = AW_RAM_LOOP_MODE;
 			left->func->set_repeat_seq(left, left->index);
 			right->activate_mode = AW_RAM_LOOP_MODE;
 			right->func->set_repeat_seq(right, right->index);
-			schedule_work(&left->vibrator_work);
-			schedule_work(&right->vibrator_work);
+			queue_work(left->work_queue, &left->vibrator_work);
+			queue_work(right->work_queue, &right->vibrator_work);
 			break;
 		case RTP_L_VIB_MODE:
 			left->func->play_stop(left);
@@ -2424,7 +2460,7 @@ static void dual_haptic_effect(int effect_mode)
 				pr_info("%s: aw_rtp_name[%d]: %s\n", __func__,
 					left->rtp_file_num,  aw_rtp_name[left->rtp_file_num]);
 				left->state = 1;
-				schedule_work(&left->rtp_work);
+				queue_work(left->work_queue, &left->rtp_work);
 			} else {
 				pr_info("%s: rtp_file_num number error:%d\n",
 					__func__, left->rtp_file_num);
@@ -2438,7 +2474,7 @@ static void dual_haptic_effect(int effect_mode)
 				pr_info("%s: aw_rtp_name[%d]: %s\n", __func__,
 					right->rtp_file_num,  aw_rtp_name[right->rtp_file_num]);
 				right->state = 1;
-				schedule_work(&right->rtp_work);
+				queue_work(right->work_queue, &right->rtp_work);
 			} else {
 				pr_info("%s: rtp_file_num number error:%d\n",
 					__func__, right->rtp_file_num);
@@ -2456,7 +2492,7 @@ static void dual_haptic_effect(int effect_mode)
 				pr_info("%s: aw_rtp_name[%d]: %s\n", __func__,
 					left->rtp_file_num,  aw_rtp_name[left->rtp_file_num]);
 				left->state = 1;
-				schedule_work(&left->rtp_work);
+				queue_work(left->work_queue, &left->rtp_work);
 			} else {
 				pr_info("%s: rtp_file_num number error:%d\n",
 					__func__, left->rtp_file_num);
@@ -2465,7 +2501,7 @@ static void dual_haptic_effect(int effect_mode)
 				pr_info("%s: aw_rtp_name[%d]: %s\n", __func__,
 					right->rtp_file_num,  aw_rtp_name[right->rtp_file_num]);
 				right->state = 1;
-				schedule_work(&right->rtp_work);
+				queue_work(right->work_queue, &right->rtp_work);
 			} else {
 				pr_info("%s: rtp_file_num number error:%d\n",
 					__func__, right->rtp_file_num);
@@ -2512,6 +2548,7 @@ static void vibrator_enable_live(struct timed_output_dev *dev, int value)
 		return;
 	}
 	mutex_lock(&aw_haptic->lock);
+	aw_drop_ff_request(aw_haptic);
 	aw_haptic->state = value;
 	aw_haptic->activate_mode = AW_RAM_MODE;
 	mutex_unlock(&aw_haptic->lock);
@@ -2543,6 +2580,7 @@ static void brightness_set_live(struct led_classdev *cdev, enum led_brightness l
 		return;
 	}
 	mutex_lock(&aw_haptic->lock);
+	aw_drop_ff_request(aw_haptic);
 	aw_haptic->amplitude = level;
 	aw_haptic->state = level;
 	aw_haptic->activate_mode = AW_RAM_MODE;
@@ -2633,6 +2671,7 @@ AW_REQUEST(ssize_t, activate_store, (struct device *dev, struct device_attribute
 		return count;
 	}
 	mutex_lock(&aw_haptic->lock);
+	aw_drop_ff_request(aw_haptic);
 	aw_haptic->state = val;
 	aw_haptic->activate_mode = aw_haptic->info.mode;
 	mutex_unlock(&aw_haptic->lock);
@@ -2888,6 +2927,7 @@ AW_REQUEST(ssize_t, rtp_store, (struct device *dev, struct device_attribute *att
 		return rc;
 	}
 	mutex_lock(&aw_haptic->lock);
+	aw_drop_ff_request(aw_haptic);
 	if ((val > 0) && (val < aw_haptic->rtp_num)) {
 		aw_haptic->state = 1;
 		aw_haptic->rtp_file_num = val;
@@ -3691,6 +3731,8 @@ AW_REQUEST(ssize_t, dual_activate_store, (struct device *dev, struct device_attr
 		aw_err("ram init failed, not allow to play!");
 		return count;
 	}
+	aw_drop_ff_request(left);
+	aw_drop_ff_request(right);
 	mutex_lock(&aw_haptic->lock);
 	ret = down_trylock(&left->sema);
 	up(&left->sema);
@@ -3901,6 +3943,8 @@ AW_REQUEST(ssize_t, dual_rtp_store, (struct device *dev, struct device_attribute
 	int rtp_r = 0;
 	int ret __maybe_unused = 0;
 
+	aw_drop_ff_request(left);
+	aw_drop_ff_request(right);
 	mutex_lock(&aw_haptic->lock);
 	ret = down_trylock(&left->sema);
 	up(&left->sema);
@@ -4517,6 +4561,7 @@ static int vibrator_init(struct aw_haptic *aw_haptic)
 	hrtimer_init(&aw_haptic->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	aw_haptic->timer.function = vibrator_timer_func;
 	INIT_WORK(&aw_haptic->vibrator_work, vibrator_work_routine);
+	INIT_WORK(&aw_haptic->timer_stop_work, timer_stop_work_routine);
 	INIT_WORK(&aw_haptic->rtp_work, rtp_work_routine);
 	mutex_init(&aw_haptic->lock);
 	mutex_init(&aw_haptic->rtp_lock);
@@ -4774,12 +4819,12 @@ static void aw_drain_work(struct aw_haptic *aw_haptic)
 	cancel_delayed_work_sync(&aw_haptic->ram_work);
 #ifdef AW_INPUT_FRAMEWORK
 	cancel_work_sync(&aw_haptic->gain_work);
-	cancel_work_sync(&aw_haptic->stop_work);
 	cancel_work_sync(&aw_haptic->input_vib_work);
 #endif
 	cancel_work_sync(&aw_haptic->haptic_audio.work);
 	cancel_work_sync(&aw_haptic->rtp_work);
 	cancel_work_sync(&aw_haptic->vibrator_work);
+	cancel_work_sync(&aw_haptic->timer_stop_work);
 #ifdef AAC_RICHTAP_SUPPORT
 	cancel_work_sync(&aw_haptic->richtap_rtp_work);
 #endif

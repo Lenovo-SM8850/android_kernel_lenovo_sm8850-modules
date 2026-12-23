@@ -1927,6 +1927,7 @@ static ssize_t rtp_auto_sin_store(struct device *dev, struct device_attribute *a
 		return rc;
 	}
 	mutex_lock(&aw_haptic->lock);
+	aw_drop_ff_request(aw_haptic);
 	if ((val > 0) && (val < aw_haptic->rtp_num)) {
 		aw_haptic->state = 1;
 		aw_haptic->rtp_file_num = val;
