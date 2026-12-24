@@ -413,6 +413,7 @@ extern void nvt_esd_check_enable(uint8_t enable);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
 int32_t nvt_pen_wakeup_set(uint8_t status);
+extern uint8_t bTouchIsAwake;
 void nvt_restore_modes_locked(void);
 int32_t nvt_ts_platform_driver_init(void);
 

@@ -911,7 +911,9 @@ int32_t nvt_update_firmware(char *firmware_name)
 		NVT_ERR("nvt_get_fw_info failed. (%d)\n", ret);
 	}
 #if NVT_CUST_PROC_CMD
-	nvt_restore_modes_locked();
+	/* The panel waits for a download it requested, and resume restores the modes. */
+	if (bTouchIsAwake || ts->nvt_ts_load_state_check != 2)
+		nvt_restore_modes_locked();
 #endif
 #if NVT_SET_CHARGER
 	if (ts->nvt_charger_notify_wq != NULL)
