@@ -81,8 +81,7 @@ static void synx_fence_enable_handler(struct work_struct *cb_dispatch)
 
 		entry = synx_util_get_map_entry(h_synx);
 		if (IS_ERR_OR_NULL(entry) || IS_ERR_OR_NULL(entry->synx_obj)) {
-			if (__ratelimit(&synx_ratelimit_state))
-				dprintk(SYNX_WARN, "Invalid map entry for h_synx %d\n", h_synx);
+			dprintk(SYNX_DBG, "no map entry for released h_synx %u\n", h_synx);
 			goto free;
 		}
 		synx_obj = entry->synx_obj;
