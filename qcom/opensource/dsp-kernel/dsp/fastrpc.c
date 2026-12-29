@@ -5985,7 +5985,12 @@ static int fastrpc_dspsignal_wait(struct fastrpc_user *fl,
 				signal_id, timeout_usec);
 		return -ETIMEDOUT;
 	} else if (ret < 0) {
-		dev_err(fl->cctx->dev, "Wait for signal %u failed %d\n", signal_id, (int)ret);
+		if (signal_id == 2 && ret == -ERESTARTSYS)
+			dev_dbg(fl->cctx->dev, "Wait for signal %u failed %d\n",
+				signal_id, (int)ret);
+		else
+			dev_err(fl->cctx->dev, "Wait for signal %u failed %d\n",
+				signal_id, (int)ret);
 		return ret;
 	}
 
