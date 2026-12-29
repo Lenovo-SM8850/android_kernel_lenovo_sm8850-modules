@@ -12,13 +12,17 @@
 #include <net/cfg80211.h>
 #include <net/ieee80211_radiotap.h>
 #include "core.h"
+#include "wondertap_internal.h"
+
 extern char *physical_name;
 
-void *wonder_mac80211_init(void);
+void *wonder_mac80211_init(struct wondertap_data *wondertap);
 void wonder_mac80211_exit(void);
-int wonder_debugfs_init(void *data);
-void wonder_debugfs_exit(void);
+int wonder_debugfs_init(struct wonder_data *wonder);
+void wonder_debugfs_exit(struct wonder_data *wonder);
 int wonder_features_init(struct wonder_data *wonder);
 void wonder_features_exit(struct wonder_data *wonder);
+extern struct ieee80211_supported_band wonder_band_5ghz;
+extern struct ieee80211_supported_band wonder_band_2ghz;
 
 #endif /* __WONDER_MAC80211_H__ */
