@@ -984,7 +984,7 @@ static int aw22xxx_i2c_probe(struct i2c_client *i2c)
 	struct aw22xxx *aw;
 	int ret;
 
-	pr_err("cjf73-3 aw22xxx_i2c_probe enter\n");
+	pr_debug("cjf73-3 aw22xxx_i2c_probe enter\n");
 	if (!i2c_check_functionality(i2c->adapter, I2C_FUNC_I2C)) {
 		dev_err(&i2c->dev, "cjf74 check_functionality failed\n");
 		return -EIO;
