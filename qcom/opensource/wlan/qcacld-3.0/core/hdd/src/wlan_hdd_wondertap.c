@@ -1909,6 +1909,14 @@ wlan_hdd_wondertap_get_channel_status_report(
 		goto osif_req_put;
 	}
 
+	/* The caller sized the report for the schedule it cached */
+	if (priv->response.num_slots > report->channel_status_len) {
+		hdd_err("num_slots %d exceeds report size %d",
+			priv->response.num_slots, report->channel_status_len);
+		errno = -EINVAL;
+		goto osif_req_put;
+	}
+
 	/* Convert response to wondertap format */
 	report->current_channel_hopping_request_tsf =
 		priv->response.hopping_request_tsf;
