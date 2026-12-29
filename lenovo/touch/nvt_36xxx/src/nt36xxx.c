@@ -3731,7 +3731,7 @@ nvt_panel_notifier_callback(enum panel_event_notifier_tag tag,
 		return;
 	}
 
-	NVT_LOG("Notification type:%d, early_trigger:%d",
+	pr_debug("Notification type:%d, early_trigger:%d",
 		notification->notif_type,
 		notification->notif_data.early_trigger);
 
@@ -3755,7 +3755,7 @@ nvt_panel_notifier_callback(enum panel_event_notifier_tag tag,
 		break;
 
 	case DRM_PANEL_EVENT_FPS_CHANGE:
-		NVT_LOG("Received fps change old fps:%d new fps:%d\n",
+		pr_debug("Received fps change old fps:%d new fps:%d\n",
 			notification->notif_data.old_fps,
 			notification->notif_data.new_fps);
 		break;
