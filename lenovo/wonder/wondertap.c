@@ -161,13 +161,13 @@ int wondertap_init(struct wondertap_data *wondertap, const struct wondertap_init
 			if (ret) {
 				wonder_error(
 					"Failed to get capabilities for channel schedule\n");
-				goto out;
+				goto err_deinit;
 			}
 
 			ret = wondertap_get_mac_tsf(wondertap, &mac_tsf);
 			if (ret) {
 				wonder_error("Failed to get TSF for channel schedule\n");
-				goto out;
+				goto err_deinit;
 			}
 
 			wondertap->cached_channel_schedule.target_switch_time_tsf =
@@ -184,6 +184,11 @@ int wondertap_init(struct wondertap_data *wondertap, const struct wondertap_init
 
 out:
 	mutex_unlock(&wondertap->lock);
+	return ret;
+
+err_deinit:
+	mutex_unlock(&wondertap->lock);
+	wondertap_deinit(wondertap);
 	return ret;
 }
 
