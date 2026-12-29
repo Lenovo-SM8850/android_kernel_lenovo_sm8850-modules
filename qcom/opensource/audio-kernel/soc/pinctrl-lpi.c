@@ -382,7 +382,7 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 		param = pinconf_to_config_param(configs[i]);
 		arg = pinconf_to_config_argument(configs[i]);
 
-		dev_err(pctldev->dev, "%s: param: %d arg: %d pin: %d\n",
+		dev_dbg(pctldev->dev, "%s: param: %d arg: %d pin: %d\n",
 			__func__, param, arg, pin);
 
 		switch (param) {
@@ -565,7 +565,7 @@ static int lpi_pinctrl_suspend(struct device *dev)
 {
 	int ret = 0;
 
-	dev_err(dev, "%s: system suspend\n", __func__);
+	dev_dbg(dev, "%s: system suspend\n", __func__);
 
 	if ((!pm_runtime_enabled(dev) || !pm_runtime_suspended(dev))) {
 		ret = lpi_pinctrl_runtime_suspend(dev);
