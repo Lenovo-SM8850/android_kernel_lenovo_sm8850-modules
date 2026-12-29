@@ -1596,6 +1596,7 @@ wlan_hdd_wondertap_set_chan_sched(void *handle,
 					  params.chan_list_len);
 	if (!params.chan_list) {
 		hdd_err("Channel list malloc failed");
+		errno = -ENOMEM;
 		goto stop_op;
 	}
 
