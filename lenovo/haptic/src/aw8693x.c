@@ -489,7 +489,7 @@ static void aw8693x_play_go(struct aw_haptic *aw_haptic, bool flag)
 		srcu_notifier_call_chain(&haptic_notifier_list, 1, &haptic_data);
 	}
 
-	aw_info("enter, flag = %d", flag);
+	aw_dbg("enter, flag = %d", flag);
 
 	if (flag) {
 		reg_val = AW8693X_BIT_PLAYCFG4_GO_ON;
@@ -508,7 +508,7 @@ static int aw8693x_wait_enter_standby(struct aw_haptic *aw_haptic)
 	while (count--) {
 		reg_val = aw8693x_get_glb_state(aw_haptic);
 		if (reg_val == AW8693X_BIT_GLBRD5_STATE_STANDBY) {
-			aw_info("entered standby!");
+			aw_dbg("entered standby!");
 			return 0;
 		}
 		usleep_range(2000, 2500);
@@ -592,7 +592,7 @@ static void aw8693x_play_mode(struct aw_haptic *aw_haptic, uint8_t play_mode)
 					 AW8693X_BIT_SYSCTRL3_STANDBY_OFF);
 		break;
 	case AW_RAM_MODE:
-		aw_info("enter ram mode");
+		aw_dbg("enter ram mode");
 		aw_haptic->play_mode = AW_RAM_MODE;
 		haptic_hv_i2c_write_bits(aw_haptic, AW8693X_REG_PLAYCFG3,
 					 AW8693X_BIT_PLAYCFG3_PLAY_MODE_MASK,
@@ -602,7 +602,7 @@ static void aw8693x_play_mode(struct aw_haptic *aw_haptic, uint8_t play_mode)
 		aw8693x_vbat_mode_config(aw_haptic, AW_CONT_VBAT_SW_COMP_MODE);
 		break;
 	case AW_RAM_LOOP_MODE:
-		aw_info("enter ram loop mode");
+		aw_dbg("enter ram loop mode");
 		aw_haptic->play_mode = AW_RAM_LOOP_MODE;
 		haptic_hv_i2c_write_bits(aw_haptic, AW8693X_REG_PLAYCFG3,
 					 AW8693X_BIT_PLAYCFG3_PLAY_MODE_MASK,
@@ -651,7 +651,7 @@ static void aw8693x_stop(struct aw_haptic *aw_haptic)
 	uint8_t reg_val = 0;
 	int ret = 0;
 
-	aw_info("enter");
+	aw_dbg("enter");
 	aw_haptic->play_mode = AW_STANDBY_MODE;
 	reg_val = AW8693X_BIT_PLAYCFG4_GO_ON;
 
