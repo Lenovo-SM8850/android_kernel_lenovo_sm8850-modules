@@ -9409,10 +9409,9 @@ void lim_update_passthru_config(struct mac_context *mac,
 				tpDphHashNode sta_ds,
 				struct pe_session *session_entry)
 {
-	if (sta_ds->staType != STA_ENTRY_PASSTHRU_PEER) {
-		pe_err("Invalid peer type");
+	if (sta_ds->staType != STA_ENTRY_PASSTHRU_PEER)
 		return;
-	}
+
 	add_sta_params->eht_capable = 0;
 	add_sta_params->he_capable = sta_ds->mlmStaContext.he_capable;
 	if (add_sta_params->he_capable)
