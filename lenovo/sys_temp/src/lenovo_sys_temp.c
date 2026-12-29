@@ -168,7 +168,7 @@ static void temp_changed_work_func(struct work_struct *work)
 	for (i = 0; i < OUTPUT_COUNT; i++)
 		dev->output[i].temp = output[i];
 	mutex_unlock(&dev->lock);
-	dev_info(dev->dev, "V=2 prod=1 front_temp=%d back_temp=%d user_temp=%d user_front_temp=%d user_back_temp=%d\n",
+	dev_dbg(dev->dev, "V=2 prod=1 front_temp=%d back_temp=%d user_temp=%d user_front_temp=%d user_back_temp=%d\n",
 		 output[0], output[1], output[2], output[3], output[4]);
 reschedule:
 	if (!READ_ONCE(dev->stopping))
