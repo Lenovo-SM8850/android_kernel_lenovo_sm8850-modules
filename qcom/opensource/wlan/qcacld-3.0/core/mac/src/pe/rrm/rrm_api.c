@@ -1534,7 +1534,7 @@ rrm_fill_beacon_ies(struct mac_context *mac, uint8_t *pIes,
 	/* Make sure that if eid is null, numEids is set to zero. */
 	num_eids = (!eids) ? 0 : numEids;
 	num_eids += (!extn_eids) ? 0 : extn_eids_count;
-	pe_err("extn_eids_count %d", extn_eids_count);
+	pe_debug("extn_eids_count %d", extn_eids_count);
 
 	total_ies_len = GET_IE_LEN_IN_BSS(bss_desc->length);
 	BcnNumIes = total_ies_len;
