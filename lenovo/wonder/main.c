@@ -94,18 +94,21 @@ static int wonder_master_bind(struct device *dev)
 	ret = wondertap_get_capabilities(wondertap, &wondertap->cap);
 	if (ret) {
 		dev_err(dev, "Failed to get wondertap capabilities, error: %d\n", ret);
-		goto err;
+		goto err_unregister;
 	}
-	put_device(&wlan_pdev->dev);
 
 	/* Initialize mac80211 follow the get capabilities from wondertap. */
 	wonder = wonder_mac80211_init(wondertap);
 	if (!wonder) {
 		dev_err(dev, "Failed to initlalize mac80211\n");
-		goto err;
+		goto err_unregister;
 	}
+	put_device(&wlan_pdev->dev);
 	wondertap->wonder = wonder;
 	return wonder_debugfs_init(wonder);
+err_unregister:
+	wondertap_unregister_ops(wondertap->wonder_ops);
+	wondertap->wonder_ops = NULL;
 err:
 	dev_err(dev, "%s(): wlan driver data invalid!\n", __func__);
 	put_device(&wlan_pdev->dev);

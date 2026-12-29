@@ -522,9 +522,10 @@ int wonder_debugfs_init(struct wonder_data *wonder)
 
 void wonder_debugfs_exit(struct wonder_data *wonder)
 {
+	/* Remove the files first, a write to them schedules the works again. */
+	debugfs_remove_recursive(wonder_debugfs_root);
 	if (wonder) {
 		cancel_delayed_work_sync(&wonder->channel_status_report_work);
 		cancel_delayed_work_sync(&wonder->channel_schedule_request_work);
 	}
-	debugfs_remove_recursive(wonder_debugfs_root);
 }
