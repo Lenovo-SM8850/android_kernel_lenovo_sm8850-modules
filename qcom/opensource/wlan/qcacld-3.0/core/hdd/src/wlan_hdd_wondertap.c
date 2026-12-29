@@ -314,6 +314,7 @@ int __wlan_hdd_stop_wondertap_intf(struct hdd_context *hdd_ctx,
 					       WLAN_WONDERTAP_VDEV_OP_TIMEOUT_MS);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_err("wondertap vdev teardown failed:%d", status);
+		cds_trigger_recovery(QDF_VDEV_STOP_RESPONSE_TIMED_OUT);
 		goto done;
 	}
 
@@ -943,6 +944,12 @@ int wlan_hdd_wondertap_init(void **handle,
 		goto destroy_sync;
 	}
 
+	if (g_wt_ctx) {
+		hdd_err("Previous wondertap session is not cleaned up");
+		errno = -EBUSY;
+		goto destroy_sync;
+	}
+
 	if (hdd_is_connection_in_progress(NULL, NULL) ||
 	    hdd_is_sta_connect_or_link_switch_in_prog(hdd_ctx,
 						      QDF_PASSTHRU_MODE)) {
@@ -1140,7 +1147,7 @@ void wlan_hdd_wondertap_deinit(void *handle,
 
 	errno = wlan_hdd_validate_context(hdd_ctx);
 	if (errno)
-		goto destroy_sync;
+		goto stop_trans;
 
 	if (wt_ctx->is_frame_filter_set) {
 		filter_req.filter_action = HDD_RCV_FILTER_CLEAR;
@@ -1153,7 +1160,7 @@ void wlan_hdd_wondertap_deinit(void *handle,
 
 	errno = __wlan_hdd_stop_wondertap_intf(hdd_ctx, wt_adapter);
 	if (errno)
-		goto destroy_sync;
+		goto stop_trans;
 
 	osif_vdev_sync_unregister(wt_adapter->dev);
 	osif_vdev_sync_wait_for_ops(vdev_sync);
@@ -1195,12 +1202,17 @@ void wlan_hdd_wondertap_deinit(void *handle,
 		mutex_unlock(&g_wt_ctx_mutex);
 	}
 
-destroy_sync:
 	osif_vdev_sync_trans_stop(vdev_sync);
 	osif_vdev_sync_destroy(vdev_sync);
 	hdd_exit();
 
 	return;
+
+stop_trans:
+	/* Recovery releases the session, which still owns the vdev sync */
+	hdd_err("wondertap deinit failed:%d", errno);
+	osif_vdev_sync_trans_stop(vdev_sync);
+	hdd_exit();
 }
 
 /**
