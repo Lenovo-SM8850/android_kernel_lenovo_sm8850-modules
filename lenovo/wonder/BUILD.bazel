@@ -49,4 +49,6 @@ ddk_headers(
     includes = [
         "include",
     ],
+    kconfigs = ["Kconfig"],
+    defconfigs = ["defconfig"],
 )
