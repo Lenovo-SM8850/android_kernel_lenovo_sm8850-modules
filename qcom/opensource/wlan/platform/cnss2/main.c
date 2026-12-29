@@ -7961,6 +7961,7 @@ void cnss_vendor_wonder_comp_unbind(struct device *comp, struct device *master,
 
 static struct platform_device *wonder_plat_dev;
 static const void *wonder_priv_data;
+static bool wonder_comp_added;
 
 static const struct component_ops wonder_comp_ops = {
 	.bind = cnss_vendor_wonder_comp_bind,
@@ -7969,14 +7970,33 @@ static const struct component_ops wonder_comp_ops = {
 
 static inline int cnss_add_vendor_wonder_component(void)
 {
+	int ret;
+
+	if (wonder_comp_added)
+		return 0;
+
 	platform_set_drvdata(wonder_plat_dev, (void *)wonder_priv_data);
 
-	return component_add(&wonder_plat_dev->dev, &wonder_comp_ops);
+	ret = component_add(&wonder_plat_dev->dev, &wonder_comp_ops);
+	if (ret) {
+		cnss_pr_err("Failed to add vendor wonder component, err = %d\n",
+			    ret);
+		platform_set_drvdata(wonder_plat_dev, NULL);
+		return ret;
+	}
+
+	wonder_comp_added = true;
+
+	return 0;
 }
 
 static inline void cnss_del_vendor_wonder_component(void)
 {
+	if (!wonder_comp_added)
+		return;
+
 	component_del(&wonder_plat_dev->dev, &wonder_comp_ops);
+	wonder_comp_added = false;
 	platform_set_drvdata(wonder_plat_dev, NULL);
 }
 
@@ -7990,9 +8010,9 @@ int cnss_set_vendor_wonder_priv_data(const void *priv_data)
 	}
 
 	if (wonder_priv_data)
-		cnss_add_vendor_wonder_component();
-	else
-		cnss_del_vendor_wonder_component();
+		return cnss_add_vendor_wonder_component();
+
+	cnss_del_vendor_wonder_component();
 
 	return 0;
 }
@@ -8000,14 +8020,18 @@ EXPORT_SYMBOL(cnss_set_vendor_wonder_priv_data);
 
 static int cnss_vendor_wonder_dev_probe(struct platform_device *plat_dev)
 {
+	int ret = 0;
+
 	if (!wonder_plat_dev) {
 		cnss_pr_info("wlan vendor wonder device probed!\n");
 		wonder_plat_dev = plat_dev;
 
 		if (wonder_priv_data)
-			return cnss_add_vendor_wonder_component();
+			ret = cnss_add_vendor_wonder_component();
+		if (ret)
+			wonder_plat_dev = NULL;
 
-		return 0;
+		return ret;
 	} else {
 		cnss_pr_info("wlan vendor wonder device already exists!\n");
 		return -EEXIST;
@@ -8284,6 +8308,12 @@ static void cnss_remove(struct platform_device *plat_dev)
 	const struct platform_device_id *device_id;
 	int ret = 0;
 
+	/* Its driver data is the wonder private data, NULL when not added */
+	if (plat_dev == wonder_plat_dev) {
+		cnss_vendor_wonder_dev_remove();
+		goto out;
+	}
+
 	if (!plat_priv) {
 		cnss_pr_err("plat priv is null\n");
 		goto out;
@@ -8299,9 +8329,6 @@ static void cnss_remove(struct platform_device *plat_dev)
 	device_id = of_id->data;
 	if (device_id->driver_data == DIRECT_LINK_DEVICE_ID) {
 		cnss_pr_info("cnss direct link device removed!\n");
-		goto out;
-	} else if (device_id->driver_data == WONDER_VENDOR_DEVICE_ID) {
-		cnss_vendor_wonder_dev_remove();
 		goto out;
 	}
 
