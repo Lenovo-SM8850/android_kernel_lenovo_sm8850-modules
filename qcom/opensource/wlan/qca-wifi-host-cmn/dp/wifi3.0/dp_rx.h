@@ -4283,7 +4283,8 @@ dp_rx_err_deliver_passthru_sg_buf(struct dp_pdev *pdev,
  * @nbuf: network buffer
  * @rx_pkt_tlvs: rx packet tlvs containing valid msdu end tlvs
  *
- * This function processes passthru msdu buffers and delivers them to stack
+ * This function processes passthru msdu buffers and delivers them to stack.
+ * It consumes @nbuf, also on failure.
  *
  * Return: 0 on success else non-zero value on failure
  */

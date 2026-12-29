@@ -1209,6 +1209,11 @@ int dp_rx_deliver_raw_passthru(struct dp_soc *soc, struct dp_vdev *vdev,
 	struct mon_rx_status rx_status = {0};
 	struct cdp_tid_rx_stats tid_stats;
 
+	if (!vdev->osif_rx) {
+		dp_rx_nbuf_free(nbuf);
+		return -EINVAL;
+	}
+
 	rx_status.tsft = hal_rx_tlv_get_ppdu_start_ts(soc->hal_soc,
 						      rx_pkt_tlvs);
 	rx_status.tsft = (rx_status.tsft << DP_PPDU_START_TS_LSHIFT_VAL) /
@@ -1233,6 +1238,7 @@ int dp_rx_deliver_raw_passthru(struct dp_soc *soc, struct dp_vdev *vdev,
 	if (!qdf_nbuf_update_radiotap(&rx_status, nbuf,
 				      qdf_nbuf_headroom(nbuf))) {
 		DP_STATS_INC(vdev->pdev, dropped.mon_radiotap_update_err, 1);
+		dp_rx_nbuf_free(nbuf);
 		return -EINVAL;
 	}
 
@@ -1240,8 +1246,7 @@ int dp_rx_deliver_raw_passthru(struct dp_soc *soc, struct dp_vdev *vdev,
 		dp_rx_msdu_stats_update(soc, nbuf, rx_pkt_tlvs, txrx_peer, 0,
 					&tid_stats, 0);
 
-	if (vdev->osif_rx)
-		vdev->osif_rx(vdev->osif_vdev, nbuf);
+	vdev->osif_rx(vdev->osif_vdev, nbuf);
 
 	return 0;
 }
@@ -1819,11 +1824,9 @@ uint8_t dp_rx_process_invalid_peer(struct dp_soc *soc, qdf_nbuf_t mpdu,
 								   rx_tlv_hdr);
 
 			dp_rx_skip_tlvs(soc, mpdu, l3_hdr_pad);
-			if (dp_rx_deliver_raw_passthru(soc, vdev, NULL, mpdu,
-						       rx_tlv_hdr))
-				goto free;
-			else
-				return 0;
+			dp_rx_deliver_raw_passthru(soc, vdev, NULL, mpdu,
+						   rx_tlv_hdr);
+			return 0;
 		}
 	}
 	qdf_spin_unlock_bh(&pdev->vdev_list_lock);
