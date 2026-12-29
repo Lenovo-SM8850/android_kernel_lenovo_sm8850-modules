@@ -172,10 +172,13 @@ int wondertap_init(struct wondertap_data *wondertap, const struct wondertap_init
 
 			wondertap->cached_channel_schedule.target_switch_time_tsf =
 				mac_tsf + caps.maximum_channel_switch_time_us + delta;
-			wondertap_ops->channel_schedule_request(
+			/* The session stays usable, a schedule can be sent again. */
+			if (wondertap_ops->channel_schedule_request(
 				wondertap->vendor_handle,
-				&wondertap->cached_channel_schedule);
-			wonder_info("Applied cached channel schedule\n");
+				&wondertap->cached_channel_schedule))
+				wonder_error("Failed to apply cached channel schedule\n");
+			else
+				wonder_info("Applied cached channel schedule\n");
 		}
 	} else {
 		wonder_error("Vendor init failed: %d\n", ret);
