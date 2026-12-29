@@ -1385,7 +1385,7 @@ static int qmi_rmnet_pm_notify_cb(struct notifier_block *notifier,
 	}
 
 	if (port && rmnet_get_powersave_notif(port) && notify_ps_on) {
-		pr_err("%s() Notify PS ON to clients\n", __func__);
+		pr_debug("%s() Notify PS ON to clients\n", __func__);
 		qmi_rmnet_ps_on_notify(port);
 	}
 done:
