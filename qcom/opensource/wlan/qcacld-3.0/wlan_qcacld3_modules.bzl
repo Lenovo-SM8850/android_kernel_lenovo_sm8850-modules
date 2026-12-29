@@ -2782,17 +2782,13 @@ def _define_module_for_target_variant_chipset(target, variant, chipset):
             "//build_dir/{}/linux-{}/dataipa-{}:{}_{}_ipam".format(tgt, board, ipa_ver, target, variant),
         ]
 
-    deps = deps + select({
-        ":wonder_enabled": [
-	    # Add dependency of wonder here
-        ],
-        "//conditions:default": [],
-    })
+    if target == "canoe":
+        deps = deps + [modules_label("lenovo/wonder:wonder_headers")]
 
     wonder_srcs = "wonder_srcs_{}".format(tvc)
     native.filegroup(
         name = wonder_srcs,
-        srcs = select({
+        srcs = ["core/hdd/src/wlan_hdd_wondertap.c"] if target == "canoe" else select({
             ":wonder_enabled": [
                 "core/hdd/src/wlan_hdd_wondertap.c",
             ],
