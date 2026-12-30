@@ -3863,6 +3863,39 @@ free_lock:
 }
 EXPORT_SYMBOL(gsi_stop_db_channel);
 
+/*
+ * RESET can fail on a channel in STOP_IN_PROC. The channel is not started
+ * again before the reset, so repeat STOP until the channel has stopped.
+ * Called with gsi_ctx->mlock held.
+ */
+static void gsi_finish_channel_stop(unsigned long chan_hdl,
+	struct gsi_chan_ctx *ctx)
+{
+	struct gsihal_reg_ee_n_gsi_ch_cmd ch_cmd;
+	struct gsihal_reg_ch_k_cntxt_0 ch_k_cntxt_0;
+	int i;
+
+	for (i = 0; i <= GSI_CHNL_STATE_MAX_RETRYCNT; i++) {
+		reinit_completion(&ctx->compl);
+		gsihal_read_reg_nk_fields(GSI_EE_n_GSI_CH_k_CNTXT_0,
+			gsi_ctx->per.ee, chan_hdl, &ch_k_cntxt_0);
+		if (ch_k_cntxt_0.chstate != GSI_CHAN_STATE_STOP_IN_PROC ||
+			i == GSI_CHNL_STATE_MAX_RETRYCNT)
+			break;
+
+		gsi_ctx->ch_dbg[chan_hdl].ch_stop++;
+		ch_cmd.chid = chan_hdl;
+		ch_cmd.opcode = GSI_CH_STOP;
+		gsihal_write_reg_n_fields(GSI_EE_n_GSI_CH_CMD,
+			gsi_ctx->per.ee, &ch_cmd);
+		wait_for_completion_timeout(&ctx->compl,
+			msecs_to_jiffies(GSI_STOP_IN_PROC_WAIT_MS));
+		usleep_range(GSI_RESET_WA_MIN_SLEEP, GSI_RESET_WA_MAX_SLEEP);
+	}
+	GSIDBG("chan_hdl=%lu state=%u after %d stops\n",
+		chan_hdl, ch_k_cntxt_0.chstate, i);
+}
+
 int gsi_reset_channel(unsigned long chan_hdl)
 {
 	enum gsi_ch_cmd_opcode op = GSI_CH_RESET;
@@ -3912,6 +3945,9 @@ int gsi_reset_channel(unsigned long chan_hdl)
 			chan_hdl, ctx->state);
 		usleep_range(GSI_RESET_WA_MIN_SLEEP, GSI_RESET_WA_MAX_SLEEP);
 	}
+
+	if (ctx->state == GSI_CHAN_STATE_STOP_IN_PROC)
+		gsi_finish_channel_stop(chan_hdl, ctx);
 
 reset:
 	reinit_completion(&ctx->compl);
@@ -3985,6 +4021,7 @@ EXPORT_SYMBOL(gsi_reset_channel);
 int gsi_dealloc_channel(unsigned long chan_hdl)
 {
 	enum gsi_ch_cmd_opcode op = GSI_CH_DE_ALLOC;
+	int i;
 	int res;
 	struct gsihal_reg_ee_n_gsi_ch_cmd ch_cmd;
 	struct gsi_chan_ctx *ctx;
@@ -4019,6 +4056,13 @@ int gsi_dealloc_channel(unsigned long chan_hdl)
 		}
 		/* A retry must consume the original IRQ before the slot is reused. */
 		res = wait_for_completion_timeout(&ctx->compl, GSI_CMD_TIMEOUT);
+		/* The interrupt can be a late one of STOP or RESET. */
+		for (i = 0; res && ctx->state == GSI_CHAN_STATE_ALLOCATED &&
+			i < GSI_CHNL_STATE_MAX_RETRYCNT; i++)
+			res = wait_for_completion_timeout(&ctx->compl,
+				msecs_to_jiffies(GSI_STOP_CMD_TIMEOUT_MS));
+		/* Do not leave a running handler to the next user of the slot. */
+		synchronize_irq(gsi_ctx->per.irq);
 		if (!res || ctx->state != GSI_CHAN_STATE_NOT_ALLOCATED) {
 			GSIERR("chan_hdl=%lu dealloc pending, state=%u\n",
 				chan_hdl, ctx->state);
